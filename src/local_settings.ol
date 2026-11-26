@@ -88,7 +88,7 @@ load_local_settings(Workspace* workspace) {
                     i++;
                 }
 
-                if local_settings_file[i] == '\n' || i >= local_settings_file.length {
+                if i >= local_settings_file.length || local_settings_file[i] == '\n' {
                     line++;
                     i++;
                 }

@@ -1151,15 +1151,6 @@ bind_descriptor_sets(Array<DescriptorSet> descriptor_sets, Params<u32> offsets) 
     vkCmdBindDescriptorSets(current_command_buffer, VkPipelineBindPoint.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.layout, 0, set_handles.length, set_handles.data, offsets.length, offsets.data);
 }
 
-write_uniform_buffer<T>(BufferObject buffer, T* data, u64 offset = 0) {
-    ubo_size := size_of(T);
-
-    ubo_data: void*;
-    vkMapMemory(device, buffer.memory, offset, ubo_size - offset, 0, &ubo_data);
-    memory_copy(ubo_data, data, ubo_size);
-    vkUnmapMemory(device, buffer.memory);
-}
-
 set_push_constant_data<T>(T* data) {
     set_push_constant_data(data, size_of(T));
 }

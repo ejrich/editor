@@ -680,7 +680,7 @@ OpenAIResponseEvent parse_openai_event_name(string chunk) {
     }
 
     name_parts := split_string(event_name, '.');
-    assert(name_parts.length >= 2);
+    if name_parts.length < 2 return OpenAIResponseEvent.None;
 
     event := OpenAIResponseEvent.None;
     if name_parts[1] == "created" {

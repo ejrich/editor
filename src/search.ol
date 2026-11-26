@@ -231,7 +231,7 @@ search_for_text(Workspace* workspace, Array<SearchResult>* results, string filte
 }
 
 search_file_for_text(Workspace* workspace, Array<SearchResult>* results, string path, string relative_path, string query, u32 max) {
-    if results.length >= max return;
+    if results.length >= max || query.length == 0 return;
 
     // Try to search in an open buffer
     existing_buffer: Buffer*;

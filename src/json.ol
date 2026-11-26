@@ -441,7 +441,7 @@ u64 parse_json(string text, u64 i, void* pointer, StructTypeInfo* type) {
         }
 
         // Check for end of object after parsing
-        if in_object && text[i] == '}' {
+        if in_object && i < text.length && text[i] == '}' {
             break;
         }
 
@@ -452,6 +452,8 @@ u64 parse_json(string text, u64 i, void* pointer, StructTypeInfo* type) {
 }
 
 u64 parse_json_value(string text, u64 i, void* pointer, TypeInfo* type_info) {
+    if i >= text.length return i;
+
     value: string;
     switch type_info.type {
         case TypeKind.Boolean; {
@@ -488,7 +490,7 @@ u64 parse_json_value(string text, u64 i, void* pointer, TypeInfo* type_info) {
                             s16_pointer := cast(s16*, pointer);
                             *s16_pointer = negative_number;
                         }
-                        case 1; {
+                        case 4; {
                             s32_pointer := cast(s32*, pointer);
                             *s32_pointer = negative_number;
                         }
@@ -508,7 +510,7 @@ u64 parse_json_value(string text, u64 i, void* pointer, TypeInfo* type_info) {
                             u16_pointer := cast(u16*, pointer);
                             *u16_pointer = number;
                         }
-                        case 1; {
+                        case 4; {
                             u32_pointer := cast(u32*, pointer);
                             *u32_pointer = number;
                         }
@@ -652,7 +654,7 @@ u64 parse_json_value(string text, u64 i, void* pointer, TypeInfo* type_info) {
                         s16_pointer := cast(s16*, pointer);
                         *s16_pointer = raw_enum_value;
                     }
-                    case 1; {
+                    case 4; {
                         s32_pointer := cast(s32*, pointer);
                         *s32_pointer = raw_enum_value;
                     }

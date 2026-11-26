@@ -136,7 +136,7 @@ string, bool open_settings_buffer() {
         editor_window.buffer_window = editor_window.buffer_window.next;
     }
 
-    settings_window.next = workspace.left_window.buffer_window;
+    settings_window.next = editor_window.buffer_window;
     editor_window.buffer_window = &settings_window;
 
     workspace.bottom_window_selected = false;
@@ -201,7 +201,9 @@ string, bool toggle_hex_view() {
 [command, pwd]
 string, bool print_working_directory() {
     workspace := get_workspace();
-    return workspace.directory, false;
+    directory := workspace.directory;
+    allocate_strings(&directory);
+    return directory, true;
 }
 
 [command, agent]
@@ -223,7 +225,7 @@ string, bool open_agent_window_command() {
             editor_window.buffer_window = editor_window.buffer_window.next;
         }
 
-        workspace.agent_data.buffer_window.next = workspace.left_window.buffer_window;
+        workspace.agent_data.buffer_window.next = editor_window.buffer_window;
         editor_window.buffer_window = &workspace.agent_data.buffer_window;
     }
 
@@ -1080,8 +1082,9 @@ clear_buffer(CommandMode mode, string new_value = empty_string) {
             case EditMode.VisualLine;
             case EditMode.VisualBlock; {
                 selection := get_selected_text();
-                memory_copy(command_prompt_buffer.buffer.data, selection.data, selection.length);
-                command_prompt_buffer = { length = selection.length; cursor = selection.length; }
+                selection_length := clamp(selection.length, 0, command_prompt_buffer_length);
+                memory_copy(command_prompt_buffer.buffer.data, selection.data, selection_length);
+                command_prompt_buffer = { length = selection.length; cursor = selection_length; }
             }
         }
     }

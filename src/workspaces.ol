@@ -280,7 +280,8 @@ close_editor_window(EditorWindow* window, bool displayed) {
     buffer_window := window.buffer_window;
     while buffer_window {
         next := buffer_window.next;
-        free_allocation(buffer_window);
+        if buffer_window.static_buffer == null
+            free_allocation(buffer_window);
         buffer_window = next;
     }
     window.buffer_window = null;

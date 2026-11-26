@@ -127,14 +127,14 @@ bool, string, ShaderStage, int read_shader_file(string input_file_name, Allocate
     stage_count := 0;
     stages: ShaderStage;
 
-    if file[0] == '/' && file[1] == '/' {
+    if file.length >= 2 && file[0] == '/' && file[1] == '/' {
         start := 2;
-        while file[start] == ' ' {
+        while start < file.length && file[start] == ' ' {
             start++;
         }
 
         end := start;
-        while file[end] != '\n' {
+        while end < file.length && file[end] != '\n' {
             end++;
         }
 

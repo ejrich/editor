@@ -1974,10 +1974,15 @@ delete_lines(u32 line_1, u32 line_2, bool delete_all, bool record = false, bool 
 }
 
 delete_lines_in_range(Buffer* buffer, BufferLine* line, u32 count, bool delete_all = false) {
+    if count == 0 return;
+
     start := line;
     new_next := line.next;
 
     each i in count {
+        if new_next == null
+            break;
+
         next := new_next.next;
         free_line_and_children(new_next);
         new_next = next;

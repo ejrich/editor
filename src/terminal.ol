@@ -476,13 +476,13 @@ handle_command(Workspace* workspace) {
     arg0 := args[0];
     if arg0 == "cd" {
         if args.length == 1 {
-            home_directory := get_environment_variable(home_environment_variable, temp_allocate);
+            home_directory := get_environment_variable(home_environment_variable, allocate);
             change_terminal_directory(workspace, home_directory);
         }
         else if args.length == 2 {
             arg1 := args[1];
             if arg1 == "~" {
-                home_directory := get_environment_variable(home_environment_variable, temp_allocate);
+                home_directory := get_environment_variable(home_environment_variable, allocate);
                 change_terminal_directory(workspace, home_directory);
             }
             else {
@@ -557,6 +557,7 @@ string, int get_command(Workspace* workspace) #inline {
     command_buffer: Array<u8>[length + 1];
     command: string = { length = length; data = command_buffer.data; }
 
+    // TODO Change to add_text_to_line
     if workspace.terminal_data.command_line.length < line_buffer_length {
         memory_copy(command_buffer.data, workspace.terminal_data.command_line.data.data + workspace.terminal_data.command_start_index, command_buffer.length);
     }

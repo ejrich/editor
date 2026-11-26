@@ -476,13 +476,13 @@ struct MemoryBlock {
 }
 
 bool verify_checksum(MemoryBlock* block) {
-    checksum: u64 = 0xFFFFFFFFFFFFFFFF ^ cast(u64, block.previous) ^ cast(u64, block.previous) ^ block.size;
+    checksum: u64 = 0xFFFFFFFFFFFFFFFF ^ cast(u64, block.previous) ^ cast(u64, block.next) ^ block.size;
 
     return checksum == block.checksum;
 }
 
 set_checksum(MemoryBlock* block) {
-    block.checksum = 0xFFFFFFFFFFFFFFFF ^ cast(u64, block.previous) ^ cast(u64, block.previous) ^ block.size;
+    block.checksum = 0xFFFFFFFFFFFFFFFF ^ cast(u64, block.previous) ^ cast(u64, block.next) ^ block.size;
 }
 
 clear_block(MemoryBlock* block) {

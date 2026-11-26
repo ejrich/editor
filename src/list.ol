@@ -86,12 +86,12 @@ bool exit_list_mode() {
         buffer = null;
         can_free_buffer = true;
         start_line = 0;
+        selected_line = -1;
     }
 
     exit_command_mode();
-    if list.cleanup != null {
+    if list.cleanup != null
         list.cleanup();
-    }
 
     return true;
 }
@@ -101,24 +101,8 @@ select_list_entry() {
 
     if list.select != null && selected_entry.key >= 0 {
         list.select(selected_entry.key);
-        list = {
-            displaying = false;
-            browsing = false;
-        }
 
-        if selected_entry.can_free_buffer {
-            free_buffer(selected_entry.buffer);
-        }
-
-        selected_entry = {
-            key = -1;
-            buffer = null;
-            can_free_buffer = true;
-            start_line = 0;
-            selected_line = -1;
-        }
-
-        exit_command_mode();
+        exit_list_mode();
     }
 }
 
@@ -133,8 +117,14 @@ bool change_list_select(int change) {
         list.start_index = 0;
     }
     else if new_index < 0 {
-        new_index = entries.length - 1;
-        list.start_index = entries.length - (entries.length % global_font_config.max_lines_without_bottom_window);
+        if entries.length {
+            new_index = entries.length - 1;
+            list.start_index = entries.length - (entries.length % global_font_config.max_lines_without_bottom_window);
+        }
+        else {
+            new_index = 0;
+            list.start_index = 0;
+        }
     }
     else if new_index < list.start_index {
         list.start_index = new_index;
@@ -273,6 +263,7 @@ draw_list_entries() {
 
     each i in entries_to_display {
         index := i + list.start_index;
+        if index >= entries.length break;
         entry := entries[index];
 
         y := initial_y + global_font_config.line_height * i;

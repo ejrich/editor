@@ -72,6 +72,9 @@ struct RunData {
 }
 
 bool start_command(string command, string directory, ProcessData* process_data, bool handle_stdin, bool is_terminal) {
+    // Ensure command is null terminated
+    command = temp_string(command);
+
     #if os == OS.Windows {
         sa: SECURITY_ATTRIBUTES = { nLength = size_of(SECURITY_ATTRIBUTES); bInheritHandle = true; }
         stdout_read_handle, stdout_write_handle, stdin_read_handle, stdin_write_handle: Handle*;

@@ -181,37 +181,44 @@ string, bool write_file(Workspace* workspace, WriteFileArguments args, WriteFile
     if !file_exists(path) return "{\"success\":false,\"error\":\"File doesn't exist\"}", false;
 
     buffer := open_workspace_file_buffer(workspace, path, args.file);
+    if buffer == null {
+        return "{\"success\":false,\"error\":\"Unable to open file\"}", false;
+    }
 
     each command in args.write_commands {
+        start_line := clamp(command.start_line - 1, 0, buffer.line_count);
+        end_line := clamp(command.end_line - 1, 0, buffer.line_count);
+        line_range := clamp(command.end_line - command.start_line, 0, buffer.line_count);
+
         switch command.type {
             case WriteFileCommandType.Insert; {
-                begin_change(buffer, -1, 0, 0, command.start_line - 1);
+                begin_change(buffer, -1, 0, 0, start_line);
 
-                line := get_buffer_line(buffer, command.start_line - 1);
+                line := get_buffer_line(buffer, start_line);
                 line = add_new_line(null, buffer, line, true, false);
                 lines_written := add_text_lines_to_buffer(buffer, line, command.text);
 
-                record_change(buffer, command.start_line - 1, command.start_line + lines_written, 0, command.start_line + lines_written);
+                record_change(buffer, start_line, command.start_line + lines_written, 0, command.start_line + lines_written);
                 output.lines_written += lines_written + 1;
             }
             case WriteFileCommandType.Delete; {
-                begin_change(buffer, command.start_line - 1, command.end_line - 1, 0, command.start_line - 1);
+                begin_change(buffer, start_line, end_line, 0, start_line);
 
-                line := get_buffer_line(buffer, command.start_line - 1);
-                delete_lines_in_range(buffer, line, command.end_line - command.start_line, true);
+                line := get_buffer_line(buffer, start_line);
+                delete_lines_in_range(buffer, line, line_range, true);
 
                 record_change(buffer, -1, 0, 0, command.start_line - 1);
-                output.lines_deleted += command.end_line - command.start_line + 1;
+                output.lines_deleted += line_range + 1;
             }
             case WriteFileCommandType.Overwrite; {
-                begin_change(buffer, command.start_line - 1, command.end_line - 1, 0, command.start_line - 1);
+                begin_change(buffer, start_line, end_line, 0, start_line);
 
-                line := get_buffer_line(buffer, command.start_line - 1);
-                delete_lines_in_range(buffer, line, command.end_line - command.start_line, false);
+                line := get_buffer_line(buffer, command.start_line);
+                delete_lines_in_range(buffer, line, line_range, false);
                 lines_written := add_text_lines_to_buffer(buffer, line, command.text);
 
-                record_change(buffer, command.start_line - 1, command.start_line + lines_written, 0, command.start_line + lines_written);
-                output.lines_deleted += command.end_line - command.start_line + 1;
+                record_change(buffer, start_line, command.start_line + lines_written, 0, command.start_line + lines_written);
+                output.lines_deleted += line_range + 1;
                 output.lines_written += lines_written + 1;
             }
         }

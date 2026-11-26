@@ -1472,8 +1472,10 @@ bool parse_debugger_output(Workspace* workspace, string text) {
             text_parts := split_string(text, ' ');
             if text_parts.length >= 2 && starts_with(text_parts[1], workspace.directory) {
                 location := text_parts[1];
-                location.length -= workspace.directory.length + 1;
-                location.data += workspace.directory.length + 1;
+                if workspace.directory.length < location.length {
+                    location.length -= workspace.directory.length + 1;
+                    location.data += workspace.directory.length + 1;
+                }
 
                 location_parts := split_string(location, ':');
                 if location_parts.length >= 2 {
@@ -1548,7 +1550,7 @@ bool parse_debugger_output(Workspace* workspace, string text) {
 
             lines := split_string(text);
             each line in lines {
-                if line.length {
+                if line.length > 2 {
                     frame: StackFrame = { active = line[2] == '*'; }
 
                     line_start := "    frame #"; #const
