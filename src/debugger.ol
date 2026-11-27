@@ -1286,8 +1286,9 @@ debugger_thread(int thread, JobData data) {
         breakpoint := buffer.breakpoints;
         while breakpoint {
             if breakpoint.active {
-                command = format_string("b %:%\n", temp_allocate, buffer.relative_path, breakpoint.line);
+                command = format_string("b %:%\n", allocate, buffer.relative_path, breakpoint.line);
                 send_command_to_debugger(workspace, command);
+                free_allocation(command.data);
             }
 
             breakpoint = breakpoint.next;

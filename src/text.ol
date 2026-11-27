@@ -81,18 +81,20 @@ float render_text(string text, u32 size, float x, float y, Vector4 color, Vector
             continue;
         }
 
-        glyph := glyphs[char];
-        if glyph.quad_dimensions.x > 0 && glyph.quad_dimensions.y > 0 {
-            line_length++;
-            x_pos := x + glyph.quad_adjust.x;
-            y_pos := y - glyph.quad_adjust.y;
+        if char < glyphs.length {
+            glyph := glyphs[char];
+            if glyph.quad_dimensions.x > 0 && glyph.quad_dimensions.y > 0 {
+                line_length++;
+                x_pos := x + glyph.quad_adjust.x;
+                y_pos := y - glyph.quad_adjust.y;
 
-            quad_data[length++] = {
-                color = color; position = { x = x_pos; y = y_pos; z = 0.0; } flags = QuadFlags.SingleChannel;
-                width = glyph.quad_dimensions.x;
-                height = glyph.quad_dimensions.y;
-                bottom_left_texture_coord = glyph.bottom_left_texture_coord;
-                top_right_texture_coord = glyph.top_right_texture_coord;
+                quad_data[length++] = {
+                    color = color; position = { x = x_pos; y = y_pos; z = 0.0; } flags = QuadFlags.SingleChannel;
+                    width = glyph.quad_dimensions.x;
+                    height = glyph.quad_dimensions.y;
+                    bottom_left_texture_coord = glyph.bottom_left_texture_coord;
+                    top_right_texture_coord = glyph.top_right_texture_coord;
+                }
             }
         }
 

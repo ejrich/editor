@@ -79,9 +79,7 @@ source_control_revert() {
 }
 
 source_control_commit(string message) {
-    if !string_is_empty(commit_command) {
-        free_allocation(commit_command.data);
-    }
+    commit_command: string;
 
     workspace := get_workspace();
     switch workspace.local_settings.source_control {
@@ -103,8 +101,6 @@ source_control_commit(string message) {
 }
 
 #private
-
-commit_command: string;
 
 loading_status: bool;
 
@@ -200,12 +196,14 @@ string, u32 line_to_entry(BufferLine* line, int status_index) {
     workspace := get_workspace();
     switch workspace.local_settings.source_control {
         case SourceControl.Git; {
-            status = cast(u32, char_to_git_status(value[0], true) | char_to_git_status(value[1]));
-            file = {
-                length = value.length - 3;
-                data = value.data + 3;
+            if value.length >= 3 {
+                status = cast(u32, char_to_git_status(value[0], true) | char_to_git_status(value[1]));
+                file = {
+                    length = value.length - 3;
+                    data = value.data + 3;
+                }
+                allocate_strings(&file);
             }
-            allocate_strings(&file);
         }
         case SourceControl.Perforce; {
             if starts_with(value, workspace.directory) {
@@ -233,12 +231,14 @@ string, u32 line_to_entry(BufferLine* line, int status_index) {
             file = value;
         }
         case SourceControl.Svn; {
-            status = cast(u32, char_to_svn_status(value[0]));
-            file = {
-                length = value.length - 8;
-                data = value.data + 8;
+            if value.length >= 8 {
+                status = cast(u32, char_to_svn_status(value[0]));
+                file = {
+                    length = value.length - 8;
+                    data = value.data + 8;
+                }
+                allocate_strings(&file);
             }
-            allocate_strings(&file);
         }
     }
 
@@ -344,6 +344,7 @@ draw_status(ListEntry entry, float x, float y, u32 max_chars_per_line) {
 
             if entry.name.length + 4 > max_chars_per_line {
                 entry.name.length = max_chars_per_line - 4;
+                if entry.name.length < 0 entry.name.length = 0;
             }
 
             render_text(settings.font_size, x, y, appearance.font_color, vec4(), "% % %", status1, status2, entry.name);
@@ -359,6 +360,7 @@ draw_status(ListEntry entry, float x, float y, u32 max_chars_per_line) {
             status := svn_status_to_string(cast(SvnStatus, entry.value1));
             if entry.name.length + 2 > max_chars_per_line {
                 entry.name.length = max_chars_per_line - 2;
+                if entry.name.length < 0 entry.name.length = 0;
             }
 
             render_text(settings.font_size, x, y, appearance.font_color, vec4(), "% %", status, entry.name);
