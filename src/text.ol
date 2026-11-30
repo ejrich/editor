@@ -977,6 +977,7 @@ load_font(string name) {
 }
 
 deinit_font() {
+    wait_for_graphics_idle();
     FT_Done_Face(font.handle);
 
     texture := font.font_texture_start;
