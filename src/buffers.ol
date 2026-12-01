@@ -552,7 +552,7 @@ switch_to_buffer(SelectedWindow window) {
         assert(original_window != null && new_window != null);
 
         if !new_window.displayed {
-            if original_window.buffer_window.static_buffer {
+            if original_window.buffer_window != null && original_window.buffer_window.static_buffer != null {
                 return;
             }
             if new_window.buffer_window == null
