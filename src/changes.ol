@@ -126,7 +126,9 @@ update_insert_mode_change(Buffer* buffer, u32 line_number, bool merging = false)
             new_length := line.length + 1 + pending_changes.old.value.length;
             new_value = { length = new_length; data = allocate(new_length); }
 
-            memory_copy(new_value.data, line.data.data, line.length);
+            each i in line.length {
+                new_value[i] = get_char(line, i);
+            }
             new_value[line.length] = '\n';
             memory_copy(new_value.data + line.length + 1, pending_changes.old.value.data, pending_changes.old.value.length);
 
@@ -226,10 +228,9 @@ record_insert_mode_change(Buffer* buffer, u32 line_number, u32 cursor) {
         has_no_changes := true;
 
         each i in insert_mode_changes.end_line - insert_mode_changes.start_line + 1 {
-            line_string: string = { length = line.length; data = line.data.data; }
             old_line := old_lines[i];
 
-            if line_string != old_line {
+            if !line_and_string_are_same(line, old_line) {
                 has_no_changes = false;
                 break;
             }
@@ -451,6 +452,18 @@ struct InsertModeChanges {
 }
 
 insert_mode_changes: InsertModeChanges;
+
+bool line_and_string_are_same(BufferLine* line, string value) {
+    if line.length != value.length return false;
+
+    each i in line.length {
+        if get_char(line, i) != value[i]
+            return false;
+    }
+
+    return true;
+}
+
 
 /*
 - Change list
