@@ -1050,8 +1050,10 @@ copy_selected(BufferWindow* buffer_window, Buffer* buffer, u32 line_1, u32 curso
             if include_end end_cursor++;
 
             copy_length := end_cursor - start_cursor;
-            copy_string = { length = copy_length; data = allocate(copy_length); }
-            copy_line_into_buffer(copy_string.data, line, 0, start_cursor, end_cursor - 1);
+            if copy_length {
+                copy_string = { length = copy_length; data = allocate(copy_length); }
+                copy_line_into_buffer(copy_string.data, line, 0, start_cursor, end_cursor - 1);
+            }
         }
     }
     else {
@@ -1109,8 +1111,8 @@ copy_selected(BufferWindow* buffer_window, Buffer* buffer, u32 line_1, u32 curso
                 copy_string.data[i++] = '\n';
             }
             else if current_line == end_line {
+                if !include_end end_cursor--;
                 if end_cursor > 0 {
-                    if !include_end end_cursor--;
                     i = copy_line_into_buffer(copy_string.data, current_line, i, 0, end_cursor);
                 }
             }
@@ -1130,6 +1132,8 @@ u32 copy_line_into_buffer(u8* buffer, BufferLine* line, u32 index, u32 start = 0
     if end == -1 {
         end = line.length - 1;
     }
+
+    if start < 0 || end < 0 return 0;
 
     if end < line_buffer_length {
         copy_length := end - start + 1;
@@ -1255,6 +1259,8 @@ paste_over_selected(u32 paste_count) {
 }
 
 paste_clipboard(BufferWindow* buffer_window, Buffer* buffer, bool before, bool over_lines, u32 paste_count, bool change_recorded, u32 additional_lines_to_record = 0) {
+    if clipboard.value.length == 0 return;
+
     recording_start_line, recording_end_line := buffer_window.line;
     line := get_buffer_line(buffer, buffer_window.line);
 
