@@ -22,9 +22,9 @@ struct AgentSettings {
 
 enum AgentType {
     OpenAI = 1;
+    Google;
     // @Future Implement these APIs
     Anthropic;
-    Google;
 }
 
 models: Array<AgentModel>;
@@ -531,6 +531,253 @@ struct OpenAIResponseEventData {
     call_id: string;
     name: string;
     sequence_number: u32;
+}
+
+
+// Google Contracts
+struct GoogleModelResponse {
+    models: Array<GoogleModel>;
+    nextPageToken: string;
+}
+
+struct GoogleModel {
+    name: string;
+    baseModelId: string;
+    version: string;
+    displayName: string;
+    description: string;
+    inputTokenLimit: u32;
+    outputTokenLimit: u32;
+    supportedGenerationMethods: Array<string>;
+    temperature: float;
+    maxTemperature: float;
+    topP: float;
+    topK: u32;
+    thinking: bool;
+}
+
+struct GoogleInteractionRequest {
+    model: string;
+    input: string;
+    [json_field, input]
+    input_steps: Array<GoogleInteractionStep>;
+    [json_field, input]
+    input_contents: Array<GoogleInteractionContent>;
+    [json_field, input]
+    input_turns: Array<GoogleInteractionTurn>;
+    system_instruction: string;
+    previous_interaction_id: string;
+    generation_config: GoogleInteractionGenerationConfig;
+    tools: Array<ToolSchema>;
+    stream: bool;
+    store := true;
+    background: bool;
+}
+
+struct GoogleInteractionGenerationConfig {
+    // temperature: float;
+    // top_p: float;
+    // seed: s32;
+    // max_output_tokens: u32;
+    stop_sequences: Array<string>;
+    thinking_level: GoogleInteractionThinkingLevel;
+    thinking_summaries: GoogleInteractionThinkingSummaries;
+    tool_choice: GoogleInteractionToolChoice;
+    response_mime_type: string;
+}
+
+enum GoogleInteractionThinkingLevel {
+    minimal = 1;
+    low;
+    medium;
+    high;
+    xhigh;
+}
+
+enum GoogleInteractionThinkingSummaries {
+    auto = 1;
+    none;
+}
+
+enum GoogleInteractionToolChoice {
+    auto = 1;
+    any;
+    none;
+    validated;
+}
+
+struct GoogleInteractionTurn {
+    role: GoogleInteractionRole;
+    content: string;
+    [json_field, content]
+    content_array: Array<GoogleInteractionContent>;
+}
+
+enum GoogleInteractionRole {
+    user = 1;
+    model;
+}
+
+struct GoogleInteraction {
+    id: string;
+    object: string;
+    model: string;
+    agent: string;
+    status: GoogleInteractionStatus;
+    created: string;
+    updated: string;
+    role: string;
+    previous_interaction_id: string;
+    outputs: Array<GoogleInteractionContent>;
+    steps: Array<GoogleInteractionStep>;
+    usage: GoogleInteractionUsage;
+}
+
+struct GoogleInteractionWithoutOutputs {
+    id: string;
+    object: string;
+    model: string;
+    agent: string;
+    status: GoogleInteractionStatus;
+    created: string;
+    updated: string;
+    role: string;
+    previous_interaction_id: string;
+    usage: GoogleInteractionUsage;
+}
+
+enum GoogleInteractionStatus {
+    in_progress = 1;
+    requires_action;
+    completed;
+    failed;
+    cancelled;
+    incomplete;
+    requires_continuation;
+}
+
+struct GoogleInteractionStep {
+    type: GoogleInteractionStepType;
+    status: GoogleInteractionStatus;
+
+    // Input / output / thought fields
+    content: Array<GoogleInteractionContent>;
+    text: string;
+    signature: string;
+
+    // Function call / result fields
+    id: string;
+    call_id: string;
+    name: string;
+    arguments: string;
+    result: string;
+    is_error: bool;
+
+    error: GoogleInteractionError;
+}
+
+enum GoogleInteractionStepType {
+    user_input = 1;
+    system_input;
+    model_output;
+    thought;
+    function_call;
+    function_result;
+}
+
+struct GoogleInteractionContent {
+    type: GoogleInteractionContentType;
+
+    // Text fields
+    text: string;
+
+    // Thought fields
+    summary: Array<GoogleInteractionTextContent>;
+    signature: string;
+
+    // Function call / result fields
+    id: string;
+    call_id: string;
+    name: string;
+    arguments: string;
+    result: string;
+    is_error: bool;
+}
+
+enum GoogleInteractionContentType {
+    text = 1;
+    thought;
+    function_call;
+    function_result;
+}
+
+struct GoogleInteractionTextContent {
+    type: GoogleInteractionContentType;
+    text: string;
+}
+
+struct GoogleInteractionUsage {
+    total_input_tokens: u32;
+    total_cached_tokens: u32;
+    total_output_tokens: u32;
+    total_tool_use_tokens: u32;
+    total_thought_tokens: u32;
+    total_tokens: u32;
+}
+
+struct GoogleInteractionError {
+    code: string;
+    message: string;
+}
+
+enum GoogleInteractionEvent {
+    None;
+    InteractionCreated;
+    InteractionStart;
+    InteractionStatusUpdate;
+    InteractionComplete;
+    InteractionCompleted;
+    StepStart;
+    StepDelta;
+    StepStop;
+    ContentStart;
+    ContentDelta;
+    ContentStop;
+    Error;
+}
+
+struct GoogleInteractionEventData {
+    event_type: string;
+    event_id: string;
+    interaction_id: string;
+    status: GoogleInteractionStatus;
+    index: u32;
+    interaction: GoogleInteractionWithoutOutputs;
+    step: GoogleInteractionStep;
+    content: GoogleInteractionContent;
+    delta: GoogleInteractionDelta;
+    error: GoogleInteractionError;
+}
+
+struct GoogleInteractionDelta {
+    type: GoogleInteractionDeltaType;
+    text: string;
+    content: GoogleInteractionTextContent;
+    signature: string;
+    id: string;
+    call_id: string;
+    name: string;
+    arguments: string;
+    partial_arguments: string;
+    arguments_delta: string;
+}
+
+enum GoogleInteractionDeltaType {
+    text = 1;
+    thought_summary;
+    thought_signature;
+    function_call;
+    arguments;
 }
 
 #private
