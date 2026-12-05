@@ -551,31 +551,33 @@ execute_terminal_command(int index, JobData data) {
 }
 
 string, int get_command(Workspace* workspace) #inline {
-    if workspace.terminal_data.command_line == null return empty_string, 0;
+    if workspace.terminal_data.command_line == null || workspace.terminal_data.command_line.length <= workspace.terminal_data.command_start_index return empty_string, 0;
 
     length := workspace.terminal_data.command_line.length - workspace.terminal_data.command_start_index;
     command_buffer: Array<u8>[length + 1];
     command: string = { length = length; data = command_buffer.data; }
 
-    // TODO Change to add_text_to_line
     if workspace.terminal_data.command_line.length < line_buffer_length {
-        memory_copy(command_buffer.data, workspace.terminal_data.command_line.data.data + workspace.terminal_data.command_start_index, command_buffer.length);
+        memory_copy(command_buffer.data, workspace.terminal_data.command_line.data.data + workspace.terminal_data.command_start_index, length);
     }
     else {
         i := 0;
+        line_start_index: u64;
         if workspace.terminal_data.command_start_index < line_buffer_length {
             copy_length := line_buffer_length - workspace.terminal_data.command_start_index;
             memory_copy(command_buffer.data, workspace.terminal_data.command_line.data.data + workspace.terminal_data.command_start_index, copy_length);
             i += copy_length;
         }
+        else {
+            line_start_index = workspace.terminal_data.command_start_index - line_buffer_length;
+        }
 
-        line_start_index := workspace.terminal_data.command_start_index;
         child := workspace.terminal_data.command_line.child;
         while child {
             if line_start_index >= line_buffer_length {
                 line_start_index -= line_buffer_length;
             }
-            else {
+            else if child.length > line_start_index {
                 copy_length := child.length - line_start_index;
                 memory_copy(command_buffer.data + i, child.data.data + line_start_index, copy_length);
                 line_start_index = 0;

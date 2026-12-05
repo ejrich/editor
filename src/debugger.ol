@@ -405,6 +405,7 @@ bool handle_debugger_press(PressState state, KeyCode code, ModCode mod, string c
                         watch := &workspace.debugger_data.watches.array[workspace.debugger_data.editing_index];
                         if watch.expression != expression {
                             clear_watch(watch);
+                            allocate_strings(&expression);
                             watch.expression = expression;
                             trigger_load_watches(workspace);
                         }
@@ -507,7 +508,7 @@ bool handle_debugger_press(PressState state, KeyCode code, ModCode mod, string c
         }
         case KeyCode.Backspace; {
             if workspace.debugger_data.editing_watch || workspace.debugger_data.editing_variable {
-                if edit_length {
+                if edit_length > 0 && edit_cursor > 0 {
                     if edit_cursor < edit_length {
                         memory_copy(edit_buffer.data + edit_cursor - 1, edit_buffer.data + edit_cursor, edit_length - edit_cursor);
                     }
@@ -525,7 +526,9 @@ bool handle_debugger_press(PressState state, KeyCode code, ModCode mod, string c
         case KeyCode.Delete; {
             if workspace.debugger_data.editing_watch || workspace.debugger_data.editing_variable {
                 if edit_cursor < edit_length {
-                    memory_copy(edit_buffer.data + edit_cursor, edit_buffer.data + edit_cursor + 1, edit_length - edit_cursor);
+                    if edit_cursor < edit_length - 1 {
+                        memory_copy(edit_buffer.data + edit_cursor, edit_buffer.data + edit_cursor + 1, edit_length - edit_cursor - 1);
+                    }
 
                     edit_length--;
                 }
@@ -960,9 +963,13 @@ delete_watch(Workspace* workspace, int watch_index) {
 clear_watch(WatchExpression* watch) {
     free_allocation(watch.expression.data);
     free_allocation(watch.data.data);
+    free_allocation(watch.value_data.data);
 
-    watch.type = { length = 0; data = null; }
-    watch.data = { length = 0; data = null; }
+    watch.expression = empty_string;
+    watch.type = empty_string;
+    watch.data = empty_string;
+    watch.value_data = empty_string;
+    clear_debug_value(&watch.value);
 }
 
 string get_edit_string() {
@@ -1694,6 +1701,7 @@ bool parse_debugger_output(Workspace* workspace, string text) {
                         register = &value;
                     }
                     else {
+                        if index >= workspace.debugger_data.registers.length break;
                         register = &workspace.debugger_data.registers.array[index++];
                         register.size = 0;
                         register.value = 0;
@@ -1965,10 +1973,14 @@ bool parse_debugger_output(Workspace* workspace, string text) {
                         }
                         if !string_is_empty(watch.value_data) {
                             free_allocation(watch.value_data.data);
+                            watch.value_data = empty_string;
                         }
                         watch.data = text;
                     }
                     else if workspace.debugger_data.parsing_value {
+                        if !string_is_empty(watch.value_data) {
+                            free_allocation(watch.value_data.data);
+                        }
                         watch.value_data = text;
                     }
                 }

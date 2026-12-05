@@ -464,7 +464,7 @@ bool handle_command_press(PressState state, KeyCode code, ModCode mod, string ch
                 if command_prompt_buffer.length > 0 {
                     if command_prompt_buffer.cursor < command_prompt_buffer.length {
                         if command_prompt_buffer.cursor < command_prompt_buffer.length - 1 {
-                            memory_copy(command_prompt_buffer.buffer.data + command_prompt_buffer.cursor, command_prompt_buffer.buffer.data + command_prompt_buffer.cursor + 1, command_prompt_buffer.length - command_prompt_buffer.cursor);
+                            memory_copy(command_prompt_buffer.buffer.data + command_prompt_buffer.cursor, command_prompt_buffer.buffer.data + command_prompt_buffer.cursor + 1, command_prompt_buffer.length - command_prompt_buffer.cursor - 1);
                         }
                         command_prompt_buffer.length--;
                     }
