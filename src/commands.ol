@@ -624,19 +624,11 @@ autocomplete_command() {
         }
 
         if candidate.length {
-            memory_copy(command_prompt_buffer.buffer.data, command_prompt_buffer.buffer.data + name_end, command_prompt_buffer.length - name_end);
-            command_prompt_buffer.length -= name_end;
-
-            if command_prompt_buffer.length {
-                each i in command_prompt_buffer.length {
-                    index := command_prompt_buffer.length - i - 1;
-                    command_prompt_buffer.buffer[index + candidate.length] = command_prompt_buffer.buffer[index];
-                }
-            }
-
-            memory_copy(command_prompt_buffer.buffer.data, candidate.data, candidate.length);
-            command_prompt_buffer.length += candidate.length;
-            command_prompt_buffer.cursor = candidate.length;
+            command_index = -1;
+            copy_length := clamp(candidate.length, 0, command_prompt_buffer_length);
+            memory_copy(command_prompt_buffer.buffer.data, candidate.data, copy_length);
+            command_prompt_buffer.length = copy_length;
+            command_prompt_buffer.cursor = copy_length;
         }
         return;
     }
@@ -753,28 +745,22 @@ autocomplete_command() {
                     escape := string_contains(full_path, " ");
                     if escape length += 2;
 
-                    memory_copy(command_prompt_buffer.buffer.data + arg_start, command_prompt_buffer.buffer.data + arg_end, command_prompt_buffer.length - arg_end);
-                    command_prompt_buffer.length -= arg_end - arg_start;
+                    prefix: string = { length = arg_start - name_start; data = buffer_string.data + name_start; }
+                    suffix: string = { length = buffer_string.length - arg_end; data = buffer_string.data + arg_end; }
 
-                    each j in command_prompt_buffer.length - arg_start {
-                        index := command_prompt_buffer.length - j - 1;
-                        command_prompt_buffer.buffer[index + length] = command_prompt_buffer.buffer[index];
-                    }
-
+                    new_command: string;
                     if escape {
-                        command_prompt_buffer.buffer[arg_start] = '"';
-                        memory_copy(command_prompt_buffer.buffer.data + arg_start + 1, full_path.data, full_path.length);
-                        command_prompt_buffer.buffer[arg_start + length - 1] = '"';
-
-                        command_prompt_buffer.length += length;
-                        command_prompt_buffer.cursor = arg_start + length;
+                        new_command = temp_string(prefix, "\"", full_path, "\"", suffix);
                     }
                     else {
-                        memory_copy(command_prompt_buffer.buffer.data + arg_start, full_path.data, full_path.length);
-
-                        command_prompt_buffer.length += full_path.length;
-                        command_prompt_buffer.cursor = arg_start + full_path.length;
+                        new_command = temp_string(prefix, full_path, suffix);
                     }
+
+                    command_index = -1;
+                    copy_length := clamp(new_command.length, 0, command_prompt_buffer_length);
+                    memory_copy(command_prompt_buffer.buffer.data, new_command.data, copy_length);
+                    command_prompt_buffer.length = copy_length;
+                    command_prompt_buffer.cursor = clamp(prefix.length + length, 0, copy_length);
                 }
                 return;
             }
@@ -1084,15 +1070,17 @@ clear_buffer(CommandMode mode, string new_value = empty_string) {
                 selection := get_selected_text();
                 selection_length := clamp(selection.length, 0, command_prompt_buffer_length);
                 memory_copy(command_prompt_buffer.buffer.data, selection.data, selection_length);
-                command_prompt_buffer = { length = selection.length; cursor = selection_length; }
+                command_prompt_buffer = { length = selection_length; cursor = selection_length; }
+                return;
             }
         }
     }
 
     if new_value.length {
+        new_value.length = clamp(new_value.length, 0, command_prompt_buffer_length);
         memory_copy(command_prompt_buffer.buffer.data, new_value.data, new_value.length);
-        command_prompt_buffer.length += new_value.length;
-        command_prompt_buffer.cursor += new_value.length;
+        command_prompt_buffer.length = new_value.length;
+        command_prompt_buffer.cursor = new_value.length;
 
         if mode == CommandMode.List {
             buffer_string, _ := get_buffer_string();
