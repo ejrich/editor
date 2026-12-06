@@ -837,8 +837,11 @@ check_for_keyword(RenderLineState* state, Array<QuadInstanceData> quad_data, int
             each keyword in state.syntax.keywords {
                 if keyword.value == current_word {
                     color := appearance.syntax_colors[cast(u8, keyword.color)];
-                    each j in 1..keyword.value.length {
-                        quad_data[length - j].color = color;
+                    chars_to_color := clamp(keyword.value.length, 0, length);
+                    if chars_to_color > 0 {
+                        each j in 1..chars_to_color {
+                            quad_data[length - j].color = color;
+                        }
                     }
                     break;
                 }
@@ -965,26 +968,39 @@ load_font(string name) {
         exit_program(1);
     }
 
-    char_index: u32;
+    char_index, max_character: u32;
     character := FT_Get_First_Char(font.handle, &char_index);
     while char_index != 0 && character < 128 {
+        max_character = character;
         character = FT_Get_Next_Char(font.handle, character, &char_index);
     }
 
-    font.char_count = character + 1;
+    font.char_count = max_character + 1;
 
     create_semaphore(&font.handle_mutex, initial_value = 1);
 }
 
 deinit_font() {
     wait_for_graphics_idle();
-    FT_Done_Face(font.handle);
+
+    semaphore_wait(&font.handle_mutex);
+    if font.handle {
+        FT_Done_Face(font.handle);
+        font.handle = null;
+    }
+    semaphore_release(&font.handle_mutex);
 
     texture := font.font_texture_start;
+    font.font_texture_start = null;
     while texture {
-        destroy_texture(texture.texture);
-        destroy_descriptor_set(texture.descriptor_set);
-        texture = texture.next;
+        next := texture.next;
+        if texture.loaded {
+            destroy_texture(texture.texture);
+            destroy_descriptor_set(texture.descriptor_set);
+        }
+        free_allocation(texture.glyphs.data);
+        free_allocation(texture);
+        texture = next;
     }
 }
 
@@ -997,8 +1013,12 @@ load_font_texture_job(int index, JobData data) {
     texture_width, texture_height, char_index: u32;
     array_resize(&texture.glyphs, font.char_count, allocate, reallocate);
 
-    font_handle := font.handle;
     semaphore_wait(&font.handle_mutex);
+    font_handle := font.handle;
+    if font_handle == null {
+        semaphore_release(&font.handle_mutex);
+        return;
+    }
 
     char_height := size * 3;
 

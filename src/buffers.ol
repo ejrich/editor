@@ -1165,7 +1165,7 @@ u32 copy_line_into_buffer(u8* buffer, BufferLine* line, u32 index, u32 start = 0
             line_start_index := current_child * line_buffer_length;
             copy_start: u32 = 0;
             if start > line_start_index {
-                copy_start = line_buffer_length - (start - line_start_index);
+                copy_start = start - line_start_index;
             }
 
             line_end_index := (current_child + 1) * line_buffer_length - 1;

@@ -645,7 +645,7 @@ deinit_graphics() {
         vkDestroyFence(device, in_flight_fences[i], &allocator);
     }
 
-    each i in swap_chain_images.length {
+    each i in render_finished_semaphores.length {
         vkDestroySemaphore(device, render_finished_semaphores[i], &allocator);
     }
 
@@ -721,6 +721,29 @@ recreate_swap_chain() {
 
     destroy_swap_chain();
     create_swap_chain();
+
+    if swap_chain_images.length != images_in_flight.length {
+        array_resize(&images_in_flight, swap_chain_images.length, allocate, reallocate);
+    }
+    each fence in images_in_flight {
+        fence = null;
+    }
+
+    if swap_chain_images.length != render_finished_semaphores.length {
+        each semaphore in render_finished_semaphores {
+            vkDestroySemaphore(device, semaphore, &allocator);
+        }
+
+        array_resize(&render_finished_semaphores, swap_chain_images.length, allocate, reallocate);
+        semaphore_info: VkSemaphoreCreateInfo;
+        each i in swap_chain_images.length {
+            result := vkCreateSemaphore(device, &semaphore_info, &allocator, &render_finished_semaphores[i]);
+            if result != VkResult.VK_SUCCESS {
+                log("Unable to create semaphore %\n", result);
+                exit_program(1);
+            }
+        }
+    }
 }
 
 BufferObject create_staging_buffer<T>(int length) {

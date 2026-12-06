@@ -225,7 +225,7 @@ send_agent_message(int thread, JobData data) {
                 if workspace.agent_data.status == AgentStatus.Cancelled break;
 
                 valid, index, chunk_size := http_get_chunk_size(response, i);
-                if !valid || index + chunk_size >= response.length {
+                if !valid || chunk_size >= response.length || index + chunk_size >= response.length {
                     carry = response.length - i;
                     memory_copy(workspace.agent_data.response_buffer.data, response.data + i, carry);
 
@@ -249,6 +249,9 @@ send_agent_message(int thread, JobData data) {
                         switch event {
                             case OpenAIResponseEvent.OutputItemAdded; {
                                 if event_data.item.type == OpenAIResponseOutputType.function_call {
+                                    if !string_is_empty(name) {
+                                        free_allocation(name.data);
+                                    }
                                     pointer := allocate_strings(&event_data.item.name, &event_data.item.call_id);
                                     name = event_data.item.name;
                                     call_id = event_data.item.call_id;
@@ -274,6 +277,8 @@ send_agent_message(int thread, JobData data) {
                                     call_id = call_id;
                                     arguments = event_data.arguments;
                                 }
+                                name = empty_string;
+                                call_id = empty_string;
                                 array_insert(&function_calls, function_call, allocate, reallocate);
                             }
                             case OpenAIResponseEvent.Completed; {
@@ -300,8 +305,9 @@ send_agent_message(int thread, JobData data) {
 
                 function_calls.length = 0;
                 free_allocation(function_calls.data);
-                response_id.length = 0;
+                function_calls.data = null;
                 free_allocation(response_id.data);
+                response_id = empty_string;
 
                 if !send_agent_request(workspace, use_ssl, domain, port, request_text) {
                     return;
@@ -883,7 +889,10 @@ bool send_agent_request(Workspace* workspace, bool use_ssl, string domain, strin
 
         if use_ssl {
             init_ssl();
-            SSL_free(workspace.agent_data.ssl);
+            if workspace.agent_data.ssl != null {
+                SSL_free(workspace.agent_data.ssl);
+                workspace.agent_data.ssl = null;
+            }
 
             ssl_success, ssl := connect_socket_openssl(socket, domain, ssl_context);
             if !ssl_success {
@@ -1060,8 +1069,10 @@ load_models_job(int thread, JobData data) {
             else {
                 length_s32: s32;
                 received, length_s32 = socket_receive(socket, workspace.agent_data.response_buffer.data + carry, workspace.agent_data.response_buffer.length - carry);
+                if !received || length_s32 < 0 break;
                 length = length_s32;
             }
+            if !received break;
 
             response_text: string = { length = length + carry; data = workspace.agent_data.response_buffer.data; }
 
@@ -1188,6 +1199,9 @@ bool, u64, u64 http_get_chunk_size(string text, u64 i) {
             break;
         }
 
+        if size > 0x0FFFFFFFFFFFFFFF {
+            break;
+        }
         size *= 16;
         if char >= '0' && char <= '9' {
             size += char - '0';

@@ -165,7 +165,12 @@ void* allocate_strings(bool null_terminate = false, Params<string*> strings) {
         length++;
     }
 
-    if length == 0 return null;
+    if length == 0 {
+        each str in strings {
+            str.data = null;
+        }
+        return null;
+    }
 
     pointer := allocate(length);
     i: s64;

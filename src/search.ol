@@ -286,13 +286,8 @@ search_file_for_text(Workspace* workspace, Array<SearchResult>* results, string 
                     }
 
                     if match && query_index == query.length {
-                        if !found_match {
-                            found_match = true;
-                            allocate_strings(&relative_path);
-                        }
-
                         result: SearchResult = {
-                            file = relative_path;
+                            file = copy_string(relative_path);
                             line = line_number;
                             column = column;
                         }
@@ -357,13 +352,8 @@ search_file_for_text(Workspace* workspace, Array<SearchResult>* results, string 
                     }
 
                     if match && query_index == query.length {
-                        if !found_match {
-                            found_match = true;
-                            allocate_strings(&relative_path);
-                        }
-
                         result: SearchResult = {
-                            file = relative_path;
+                            file = copy_string(relative_path);
                             line = line_number;
                             column = column;
                         }
@@ -1063,8 +1053,14 @@ search_file_job(int thread, JobData data) {
                     }
 
                     if match && filter_index == search_filter.length {
-                        line: string = { data = file.data + i - column + 1; }
-                        while line.length < global_font_config.max_chars_per_line {
+                        line_start := i - column + 1;
+                        max_length := file.length - line_start;
+                        if max_length > global_font_config.max_chars_per_line {
+                            max_length = global_font_config.max_chars_per_line;
+                        }
+
+                        line: string = { data = file.data + line_start; }
+                        while line.length < max_length {
                             if line[line.length] == '\n' {
                                 break;
                             }

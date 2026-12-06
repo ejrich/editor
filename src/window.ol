@@ -541,7 +541,10 @@ else #if os == OS.Windows {
                 GetKeyboardState(key_state.data);
                 char: CArray<u8>[2];
                 c := ToAscii(wParam, 0, key_state.data, &char, 0);
-                str: string = { length = c; data = &char; }
+                str: string;
+                if c > 0 {
+                    str = { length = c; data = &char; }
+                }
 
                 handle_key_event(state, key_code, mod_code, str);
             }
