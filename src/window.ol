@@ -106,7 +106,7 @@ create_window() {
         bitmap_data := cast(u32*, icon_bits + icon_header.offset1);
         each x in icon_header.width1 {
             each y in icon_header.height1 {
-                icon_bitmap_array[x + (icon_header.height1 - 1 - y) * icon_header.height1 + 2] = bitmap_data[x + y * icon_header.height1];
+                icon_bitmap_array[x + (icon_header.height1 - 1 - y) * icon_header.width1 + 2] = bitmap_data[x + y * icon_header.width1];
             }
         }
 
