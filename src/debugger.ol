@@ -8,6 +8,7 @@ struct DebuggerData {
     buffer: Buffer = { read_only = true; title = get_debugger_buffer_title; }
     buffer_window: BufferWindow;
     send_mutex: Semaphore;
+    data_mutex: Semaphore;
     command_executing: bool;
     command_exited: bool;
     skip_next_stop: bool;
@@ -161,6 +162,9 @@ draw_debugger_views(Workspace* workspace) {
     available_lines := global_font_config.bottom_window_max_lines;
     i := workspace.debugger_data.view_start_index;
     blank_background: Vector4;
+
+    semaphore_wait(&workspace.debugger_data.data_mutex);
+    defer semaphore_release(&workspace.debugger_data.data_mutex);
 
     switch workspace.debugger_data.view {
         case DebuggerView.Locals; {
@@ -402,13 +406,19 @@ bool handle_debugger_press(PressState state, KeyCode code, ModCode mod, string c
 
                 if workspace.debugger_data.editing_index < workspace.debugger_data.watches.length {
                     if expression.length {
-                        watch := &workspace.debugger_data.watches.array[workspace.debugger_data.editing_index];
-                        if watch.expression != expression {
-                            clear_watch(watch);
-                            allocate_strings(&expression);
-                            watch.expression = expression;
-                            trigger_load_watches(workspace);
+                        changed: bool;
+                        semaphore_wait(&workspace.debugger_data.data_mutex);
+                        if workspace.debugger_data.editing_index < workspace.debugger_data.watches.length {
+                            watch := &workspace.debugger_data.watches.array[workspace.debugger_data.editing_index];
+                            if watch.expression != expression {
+                                clear_watch(watch);
+                                allocate_strings(&expression);
+                                watch.expression = expression;
+                                changed = true;
+                            }
                         }
+                        semaphore_release(&workspace.debugger_data.data_mutex);
+                        if changed trigger_load_watches(workspace);
                     }
                     else {
                         delete_watch(workspace, workspace.debugger_data.editing_index);
@@ -420,7 +430,9 @@ bool handle_debugger_press(PressState state, KeyCode code, ModCode mod, string c
                         expression = expression;
                     }
 
+                    semaphore_wait(&workspace.debugger_data.data_mutex);
                     add_to_array(&workspace.debugger_data.watches, watch);
+                    semaphore_release(&workspace.debugger_data.data_mutex);
                     trigger_load_watches(workspace);
                 }
 
@@ -946,6 +958,9 @@ delete_watch_at_current_index(Workspace* workspace) {
 }
 
 delete_watch(Workspace* workspace, int watch_index) {
+    semaphore_wait(&workspace.debugger_data.data_mutex);
+    defer semaphore_release(&workspace.debugger_data.data_mutex);
+
     if watch_index < workspace.debugger_data.watches.length {
         watch := &workspace.debugger_data.watches.array[watch_index];
         clear_watch(watch);
@@ -1470,6 +1485,9 @@ bool parse_debugger_output(Workspace* workspace, string text) {
 
     if text.length == 0 return true;
 
+    semaphore_wait(&workspace.debugger_data.data_mutex);
+    defer semaphore_release(&workspace.debugger_data.data_mutex);
+
     switch workspace.debugger_data.parse_status {
         case DebuggerParseStatus.Source; {
             // Lines found in module `editor
@@ -1943,6 +1961,10 @@ bool parse_debugger_output(Workspace* workspace, string text) {
             // error: Couldn't apply expression side effects : Couldn't dematerialize a result variable: couldn't read its memory
             watch: WatchExpression*;
             if workspace.debugger_data.evaluating_watch {
+                if workspace.debugger_data.watch_index >= workspace.debugger_data.watches.length {
+                    workspace.debugger_data.parse_status = DebuggerParseStatus.None;
+                    return true;
+                }
                 watch = &workspace.debugger_data.watches.array[workspace.debugger_data.watch_index];
                 if !watch.parsing {
                     watch.parsing = true;
@@ -2212,17 +2234,27 @@ trigger_load_watches(Workspace* workspace) {
 load_watches(int thread, JobData data) {
     workspace: Workspace* = data.pointer;
 
-    each i in workspace.debugger_data.watches.length {
-        evaluate_watch(workspace, i);
+    i := 0;
+    while true {
+        expression: string;
+        semaphore_wait(&workspace.debugger_data.data_mutex);
+        if i < workspace.debugger_data.watches.length {
+            expression = copy_string(workspace.debugger_data.watches.array[i].expression);
+        }
+        semaphore_release(&workspace.debugger_data.data_mutex);
+
+        if string_is_empty(expression) break;
+
+        evaluate_watch(workspace, i, expression);
+        free_allocation(expression.data);
+        i++;
     }
 
     adjust_view_index(workspace);
     trigger_window_update();
 }
 
-evaluate_watch(Workspace* workspace, int index) {
-    watch := &workspace.debugger_data.watches.array[index];
-
+evaluate_watch(Workspace* workspace, int index, string expression) {
     workspace.debugger_data = {
         parse_status = DebuggerParseStatus.Expression;
         wait_for_full_output = true;
@@ -2230,7 +2262,7 @@ evaluate_watch(Workspace* workspace, int index) {
         watch_index = index;
     }
 
-    evaluate_expression(workspace, watch.expression);
+    evaluate_expression(workspace, expression);
 }
 
 evaluate_expression(Workspace* workspace, string expression) {
