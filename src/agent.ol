@@ -98,6 +98,9 @@ send_agent_message(int thread, JobData data) {
     use_ssl, domain, port := parse_url(model_settings.url);
 
     request_text := build_agent_request(workspace, model, domain, workspace.agent_data.previous_response_id, message);
+    if string_is_empty(request_text) {
+        return;
+    }
 
     if !send_agent_request(workspace, use_ssl, domain, port, request_text) {
         return;
@@ -110,13 +113,8 @@ send_agent_message(int thread, JobData data) {
     receiving_chunks := false;
     carry := 0;
     desired_buffer_size := 0;
-    event := OpenAIResponseEvent.None;
 
-    response_id: string;
-
-    function_calls: Array<FunctionCall>;
-    name: string;
-    call_id: string;
+    response_state: AgentResponseState;
 
     while workspace.agent_data.status != AgentStatus.Cancelled {
         if carry == workspace.agent_data.response_buffer.length {
@@ -142,15 +140,14 @@ send_agent_message(int thread, JobData data) {
             // Reconnect and resend if the socket was closed
             if !response_parsed {
                 if !send_agent_request(workspace, use_ssl, domain, port, request_text, true) {
+                    reset_response_state(&response_state);
                     return;
                 }
                 carry = 0;
                 continue;
             }
 
-            if !string_is_empty(response_id) {
-                free_allocation(response_id.data);
-            }
+            reset_response_state(&response_state);
             close_and_clear_socket(workspace, use_ssl);
             workspace.agent_data.status = AgentStatus.Disconnected;
             return;
@@ -170,47 +167,7 @@ send_agent_message(int thread, JobData data) {
                     response = { length = response.length - index; data = response.data + index; }
                 }
                 else {
-                    response_object := parse_json<OpenAIResponse>(http_response.body);
-                    allocate_strings(&response_object.id);
-                    response_id = response_object.id;
-
-                    each output in response_object.output {
-                        switch output.type {
-                            case OpenAIResponseOutputType.message;
-                            case OpenAIResponseOutputType.reasoning; {
-                                each content in output.content {
-                                    switch content.type {
-                                        case OpenAIResponseOutputContentType.output_text; {
-                                            add_to_agent_buffer(workspace, content.text);
-                                            add_agent_buffer_new_lines(workspace, 1);
-                                        }
-                                        case OpenAIResponseOutputContentType.reasoning_text; {
-                                            add_to_agent_buffer(workspace, content.text, BufferLineFlags.Thinking);
-                                            add_agent_buffer_new_lines(workspace, 2);
-                                        }
-                                    }
-                                }
-                            }
-                            case OpenAIResponseOutputType.function_call; {
-                                allocate_strings(&output.name, &output.call_id);
-                                allocate_strings(&output.arguments);
-                                function_call: FunctionCall = {
-                                    name = output.name;
-                                    call_id = output.call_id;
-                                    arguments = output.arguments;
-                                }
-                                array_insert(&function_calls, function_call, allocate, reallocate);
-                            }
-                        }
-
-                        if output.content.length
-                            free_allocation(output.content.data);
-                    }
-
-                    if response_object.output.length
-                        free_allocation(response_object.output.data);
-
-                    workspace.agent_data.context = response_object.usage.total_tokens;
+                    parse_agent_response(workspace, model_settings.type, http_response.body, &response_state);
                 }
             }
             else {
@@ -241,55 +198,7 @@ send_agent_message(int thread, JobData data) {
 
                 if chunk_size {
                     chunk: string = { length = chunk_size; data = response.data + i; }
-                    if starts_with(chunk, "event: ") {
-                        event = parse_openai_event_name(chunk);
-                    }
-                    else if starts_with(chunk, "data: ") {
-                        event_data := parse_json<OpenAIResponseEventData>(chunk, 6);
-                        switch event {
-                            case OpenAIResponseEvent.OutputItemAdded; {
-                                if event_data.item.type == OpenAIResponseOutputType.function_call {
-                                    if !string_is_empty(name) {
-                                        free_allocation(name.data);
-                                    }
-                                    pointer := allocate_strings(&event_data.item.name, &event_data.item.call_id);
-                                    name = event_data.item.name;
-                                    call_id = event_data.item.call_id;
-                                }
-                            }
-                            case OpenAIResponseEvent.ReasoningTextDelta; {
-                                workspace.agent_data.status = AgentStatus.Thinking;
-                                add_to_agent_buffer(workspace, event_data.delta, BufferLineFlags.Thinking);
-                            }
-                            case OpenAIResponseEvent.OutputTextDelta; {
-                                workspace.agent_data.status = AgentStatus.Outputting;
-                                add_to_agent_buffer(workspace, event_data.delta);
-                            }
-                            case OpenAIResponseEvent.ReasoningTextDone; {
-                                workspace.agent_data.status = AgentStatus.ThinkingComplete;
-                                add_agent_buffer_new_lines(workspace, 2);
-                                trigger_window_update();
-                            }
-                            case OpenAIResponseEvent.FunctionCallArgumentsDone; {
-                                allocate_strings(&event_data.arguments);
-                                function_call: FunctionCall = {
-                                    name = name;
-                                    call_id = call_id;
-                                    arguments = event_data.arguments;
-                                }
-                                name = empty_string;
-                                call_id = empty_string;
-                                array_insert(&function_calls, function_call, allocate, reallocate);
-                            }
-                            case OpenAIResponseEvent.Completed; {
-                                allocate_strings(&event_data.response.id);
-                                response_id = event_data.response.id;
-                                workspace.agent_data.context = event_data.response.usage.total_tokens;
-                                if function_calls.length == 0
-                                    add_agent_buffer_new_lines(workspace, 1);
-                            }
-                        }
-                    }
+                    parse_agent_stream_chunk(workspace, model_settings.type, chunk, &response_state);
                     i += chunk_size + 2;
                 }
                 else {
@@ -300,23 +209,17 @@ send_agent_message(int thread, JobData data) {
         }
 
         if (receiving_chunks && has_end_chunk) || (!receiving_chunks && response_parsed) {
-            if function_calls.length {
-                request_text = handle_function_calls(workspace, model, domain, response_id, function_calls);
+            if response_state.function_calls.length {
+                request_text = handle_function_calls(workspace, model, domain, response_state.response_id, response_state.function_calls);
+                reset_response_state(&response_state);
 
-                function_calls.length = 0;
-                free_allocation(function_calls.data);
-                function_calls.data = null;
-                free_allocation(response_id.data);
-                response_id = empty_string;
-
-                if !send_agent_request(workspace, use_ssl, domain, port, request_text) {
+                if string_is_empty(request_text) || !send_agent_request(workspace, use_ssl, domain, port, request_text) {
                     return;
                 }
 
                 receiving_chunks = false;
                 response_parsed = false;
                 carry = 0;
-                event = OpenAIResponseEvent.None;
             }
             else {
                 break;
@@ -325,6 +228,7 @@ send_agent_message(int thread, JobData data) {
     }
 
     if workspace.agent_data.status == AgentStatus.Cancelled {
+        reset_response_state(&response_state);
         close_and_clear_socket(workspace, use_ssl);
         return;
     }
@@ -332,6 +236,10 @@ send_agent_message(int thread, JobData data) {
     if !string_is_empty(workspace.agent_data.previous_response_id) {
         free_allocation(workspace.agent_data.previous_response_id.data);
     }
+
+    response_id := response_state.response_id;
+    response_state.response_id = empty_string;
+    reset_response_state(&response_state);
 
     workspace.agent_data = {
         previous_response_id = response_id;
@@ -789,36 +697,81 @@ enum GoogleInteractionDeltaType {
 #private
 
 // Agent functions
+agent_system_instructions := "Do not use latex in the output and make the output text easy to read without formatting."; #const
+
 struct FunctionCall {
     name: string;
     call_id: string;
     arguments: string;
 }
 
-string handle_function_calls(Workspace* workspace, AgentModel model, string domain, string response_id, Array<FunctionCall> function_calls) {
-    function_call_allocations: Array<bool>[function_calls.length];
-    function_call_outputs: Array<OpenAIResponseOutput>[function_calls.length];
+struct FunctionCallResult {
+    name: string;
+    call_id: string;
+    output: string;
+    allocated: bool;
+}
 
-    each function_call, i in function_calls {
-        result, allocated := call_function(workspace, function_call);
-        output: OpenAIResponseOutput = {
-            type = OpenAIResponseOutputType.function_call_output;
-            call_id = function_calls[i].call_id;
-            output = result;
+struct AgentResponseState {
+    response_id: string;
+    function_calls: Array<FunctionCall>;
+
+    // Streaming state
+    openai_event: OpenAIResponseEvent;
+    google_event: GoogleInteractionEvent;
+    pending_call_name: string;
+    pending_call_id: string;
+}
+
+reset_response_state(AgentResponseState* state) {
+    if state.function_calls.length {
+        each function_call in state.function_calls {
+            if !string_is_empty(function_call.name) {
+                free_allocation(function_call.name.data);
+            }
+            if !string_is_empty(function_call.arguments) {
+                free_allocation(function_call.arguments.data);
+            }
         }
-        function_call_outputs[i] = output;
-        function_call_allocations[i] = allocated;
+        free_allocation(state.function_calls.data);
+        state.function_calls.length = 0;
+        state.function_calls.data = null;
     }
 
-    request_text := build_agent_request(workspace, model, domain, response_id, function_call_outputs);
+    if !string_is_empty(state.response_id) {
+        free_allocation(state.response_id.data);
+        state.response_id = empty_string;
+    }
 
-    each i in function_calls.length {
-        if function_call_allocations[i] {
-            free_allocation(function_call_outputs[i].output.data);
+    if !string_is_empty(state.pending_call_name) {
+        free_allocation(state.pending_call_name.data);
+        state.pending_call_name = empty_string;
+        state.pending_call_id = empty_string;
+    }
+
+    state.openai_event = OpenAIResponseEvent.None;
+    state.google_event = GoogleInteractionEvent.None;
+}
+
+string handle_function_calls(Workspace* workspace, AgentModel model, string domain, string response_id, Array<FunctionCall> function_calls) {
+    results: Array<FunctionCallResult>[function_calls.length];
+
+    each function_call, i in function_calls {
+        output, allocated := call_function(workspace, function_call);
+        results[i] = {
+            name = function_call.name;
+            call_id = function_call.call_id;
+            output = output;
+            allocated = allocated;
         }
+    }
 
-        free_allocation(function_calls[i].name.data);
-        free_allocation(function_calls[i].arguments.data);
+    request_text := build_function_call_results_request(workspace, model, domain, response_id, results);
+
+    each result in results {
+        if result.allocated {
+            free_allocation(result.output.data);
+        }
     }
 
     return request_text;
@@ -838,10 +791,109 @@ string, bool call_function(Workspace* workspace, FunctionCall function_call) {
     return result, allocated;
 }
 
-string build_agent_request(Workspace* workspace, AgentModel model, string domain, string response_id, string message = empty_string, Params<OpenAIResponseOutput> function_call_output) {
+// API Dispatch
+string build_models_request(Workspace* workspace, AgentSettings setting, string domain) {
+    switch setting.type {
+        case AgentType.OpenAI;
+            return build_openai_models_request(workspace, setting, domain);
+    }
+
+    return empty_string;
+}
+
+parse_models_response(AgentType type, u32 api_index, string body) {
+    switch type {
+        case AgentType.OpenAI;
+            parse_openai_models_response(api_index, body);
+    }
+}
+
+string build_agent_request(Workspace* workspace, AgentModel model, string domain, string response_id, string message) {
+    model_settings := agent_settings[model.api];
+    switch model_settings.type {
+        case AgentType.OpenAI;
+            return build_openai_request(workspace, model, domain, response_id, message);
+    }
+
+    return empty_string;
+}
+
+string build_function_call_results_request(Workspace* workspace, AgentModel model, string domain, string response_id, Array<FunctionCallResult> results) {
+    model_settings := agent_settings[model.api];
+    switch model_settings.type {
+        case AgentType.OpenAI;
+            return build_openai_function_call_results_request(workspace, model, domain, response_id, results);
+    }
+
+    return empty_string;
+}
+
+parse_agent_response(Workspace* workspace, AgentType type, string body, AgentResponseState* state) {
+    switch type {
+        case AgentType.OpenAI;
+            parse_openai_response(workspace, body, state);
+    }
+}
+
+parse_agent_stream_chunk(Workspace* workspace, AgentType type, string chunk, AgentResponseState* state) {
+    switch type {
+        case AgentType.OpenAI;
+            parse_openai_stream_chunk(workspace, chunk, state);
+    }
+}
+
+// OpenAI API
+string build_openai_models_request(Workspace* workspace, AgentSettings setting, string domain) {
+    request: HTTPRequest = {
+        version = HTTPVersion.HTTP1_1;
+        method = HTTPMethod.GET;
+        connection = HTTPConnection.Close;
+        resource = "/v1/models";
+        host = domain;
+    }
+
+    if !string_is_empty(setting.token) {
+        request.authorization = temp_string("Bearer ", setting.token);
+    }
+
+    return serialize_http_request(request, allocate_from_request_buffer, workspace);
+}
+
+parse_openai_models_response(u32 api_index, string body) {
+    model_list := parse_json<OpenAIModelResponse>(body);
+    agent_model: AgentModel = { api = api_index; }
+
+    each model in model_list.data {
+        if string_is_empty(model.shutdown_date) {
+            allocate_strings(&model.id);
+            agent_model.name = model.id;
+            array_insert(&models, agent_model, allocate, reallocate);
+        }
+    }
+
+    if model_list.data.length {
+        free_allocation(model_list.data.data);
+    }
+}
+
+string build_openai_function_call_results_request(Workspace* workspace, AgentModel model, string domain, string response_id, Array<FunctionCallResult> results) {
+    function_call_outputs: Array<OpenAIResponseOutput>[results.length];
+
+    each result, i in results {
+        function_call_outputs[i] = {
+            type = OpenAIResponseOutputType.function_call_output;
+            call_id = result.call_id;
+            output = result.output;
+        }
+    }
+
+    return build_openai_request(workspace, model, domain, response_id, function_call_outputs);
+}
+
+string build_openai_request(Workspace* workspace, AgentModel model, string domain, string response_id, string message = empty_string, Params<OpenAIResponseOutput> function_call_output) {
     responses_request: OpenAIResponseRequest = {
         model = model.name;
-        instructions = "Do not use latex in the output and make the output text easy to read without formatting.";
+        instructions = agent_system_instructions;
         input = message;
         input_array = function_call_output;
         stream = true;
@@ -871,6 +923,102 @@ string build_agent_request(Workspace* workspace, AgentModel model, string domain
     }
 
     return serialize_http_request(request, allocate_from_request_buffer, workspace);
+}
+
+parse_openai_response(Workspace* workspace, string body, AgentResponseState* state) {
+    response_object := parse_json<OpenAIResponse>(body);
+    allocate_strings(&response_object.id);
+    state.response_id = response_object.id;
+
+    each output in response_object.output {
+        switch output.type {
+            case OpenAIResponseOutputType.message;
+            case OpenAIResponseOutputType.reasoning; {
+                each content in output.content {
+                    switch content.type {
+                        case OpenAIResponseOutputContentType.output_text; {
+                            add_to_agent_buffer(workspace, content.text);
+                            add_agent_buffer_new_lines(workspace, 1);
+                        }
+                        case OpenAIResponseOutputContentType.reasoning_text; {
+                            add_to_agent_buffer(workspace, content.text, BufferLineFlags.Thinking);
+                            add_agent_buffer_new_lines(workspace, 2);
+                        }
+                    }
+                }
+            }
+            case OpenAIResponseOutputType.function_call; {
+                allocate_strings(&output.name, &output.call_id);
+                allocate_strings(&output.arguments);
+                function_call: FunctionCall = {
+                    name = output.name;
+                    call_id = output.call_id;
+                    arguments = output.arguments;
+                }
+                array_insert(&state.function_calls, function_call, allocate, reallocate);
+            }
+        }
+
+        if output.content.length
+            free_allocation(output.content.data);
+    }
+
+    if response_object.output.length
+        free_allocation(response_object.output.data);
+
+    workspace.agent_data.context = response_object.usage.total_tokens;
+}
+
+parse_openai_stream_chunk(Workspace* workspace, string chunk, AgentResponseState* state) {
+    if starts_with(chunk, "event: ") {
+        state.openai_event = parse_openai_event_name(chunk);
+    }
+    else if starts_with(chunk, "data: ") {
+        event_data := parse_json<OpenAIResponseEventData>(chunk, 6);
+        switch state.openai_event {
+            case OpenAIResponseEvent.OutputItemAdded; {
+                if event_data.item.type == OpenAIResponseOutputType.function_call {
+                    if !string_is_empty(state.pending_call_name) {
+                        free_allocation(state.pending_call_name.data);
+                    }
+                    allocate_strings(&event_data.item.name, &event_data.item.call_id);
+                    state.pending_call_name = event_data.item.name;
+                    state.pending_call_id = event_data.item.call_id;
+                }
+            }
+            case OpenAIResponseEvent.ReasoningTextDelta; {
+                workspace.agent_data.status = AgentStatus.Thinking;
+                add_to_agent_buffer(workspace, event_data.delta, BufferLineFlags.Thinking);
+            }
+            case OpenAIResponseEvent.OutputTextDelta; {
+                workspace.agent_data.status = AgentStatus.Outputting;
+                add_to_agent_buffer(workspace, event_data.delta);
+            }
+            case OpenAIResponseEvent.ReasoningTextDone; {
+                workspace.agent_data.status = AgentStatus.ThinkingComplete;
+                add_agent_buffer_new_lines(workspace, 2);
+                trigger_window_update();
+            }
+            case OpenAIResponseEvent.FunctionCallArgumentsDone; {
+                allocate_strings(&event_data.arguments);
+                function_call: FunctionCall = {
+                    name = state.pending_call_name;
+                    call_id = state.pending_call_id;
+                    arguments = event_data.arguments;
+                }
+                state.pending_call_name = empty_string;
+                state.pending_call_id = empty_string;
+                array_insert(&state.function_calls, function_call, allocate, reallocate);
+            }
+            case OpenAIResponseEvent.Completed; {
+                allocate_strings(&event_data.response.id);
+                state.response_id = event_data.response.id;
+                workspace.agent_data.context = event_data.response.usage.total_tokens;
+                if state.function_calls.length == 0
+                    add_agent_buffer_new_lines(workspace, 1);
+            }
+        }
+    }
 }
 
 bool send_agent_request(Workspace* workspace, bool use_ssl, string domain, string port, string request_text, bool close = false) {
@@ -1010,20 +1158,9 @@ load_models_job(int thread, JobData data) {
     each setting, i in agent_settings {
         use_ssl, domain, port := parse_url(setting.url);
 
-        request: HTTPRequest = {
-            version = HTTPVersion.HTTP1_1;
-            method = HTTPMethod.GET;
-            connection = HTTPConnection.Close;
-            resource = "/v1/models";
-            host = domain;
-        }
-
-        if !string_is_empty(setting.token) {
-            request.authorization = temp_string("Bearer ", setting.token);
-        }
-
         workspace := get_workspace();
-        request_text := serialize_http_request(request, allocate_from_request_buffer, workspace);
+        request_text := build_models_request(workspace, setting, domain);
+        if string_is_empty(request_text) continue;
 
         success, socket := connect_to_socket_with_retry(domain, port);
         ssl: SSL*;
@@ -1078,20 +1215,7 @@ load_models_job(int thread, JobData data) {
 
             valid, index, response := parse_http_response(response_text);
             if valid {
-                model_list := parse_json<OpenAIModelResponse>(response.body);
-                agent_model: AgentModel = { api = i; }
-
-                each model in model_list.data {
-                    if string_is_empty(model.shutdown_date) {
-                        allocate_strings(&model.id);
-                        agent_model.name = model.id;
-                        array_insert(&models, agent_model, allocate, reallocate);
-                    }
-                }
-
-                if model_list.data.length {
-                    free_allocation(model_list.data.data);
-                }
+                parse_models_response(setting.type, i, response.body);
                 break;
             }
             else {
