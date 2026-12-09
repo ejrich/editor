@@ -31,6 +31,7 @@ init_workspaces() {
 
         create_semaphore(&workspace.run_data.run_mutex, initial_value = 1);
         create_semaphore(&workspace.debugger_data.send_mutex, initial_value = 1);
+        create_semaphore(&workspace.debugger_data.data_mutex, initial_value = 1);
     }
 
     init_workspace(&workspaces[current_workspace]);

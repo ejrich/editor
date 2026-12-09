@@ -1,3 +1,7 @@
+init_list() {
+    create_semaphore(&selected_entry_mutex, initial_value = 1);
+}
+
 start_list_mode(string title, ListEntries entries, ListTotal total, Callback load_entry, ListFilter filter, ListDrawEntry draw = null, ListEntrySelect select = null, ListEntryAction action = null, ListCleanup cleanup = null, string initial_value = empty_string, bool* loading = null) {
     list = {
         displaying = true;
@@ -78,16 +82,7 @@ bool exit_list_mode() {
         browsing = false;
     }
 
-    if selected_entry.can_free_buffer {
-        free_buffer(selected_entry.buffer);
-    }
-    selected_entry = {
-        key = -1;
-        buffer = null;
-        can_free_buffer = true;
-        start_line = 0;
-        selected_line = -1;
-    }
+    reset_selected_entry();
 
     exit_command_mode();
     if list.cleanup != null
@@ -164,12 +159,41 @@ struct ListEntry {
     value3: string;
 }
 
+struct SelectedEntryRequest {
+    key: int;
+    request_id: u64;
+}
+
 struct SelectedEntry {
     key := -1;
+    request_id: u64;
     buffer: Buffer*;
     can_free_buffer: bool;
     start_line: int;
     selected_line: int;
+}
+
+set_pending_selected_entry(u64 request_id, Buffer* buffer, bool can_free_buffer, int start_line = 0, int selected_line = -1) {
+    semaphore_wait(&selected_entry_mutex);
+    if request_id == selected_entry_request_id {
+        if has_pending_selected_entry && pending_selected_entry.can_free_buffer {
+            free_buffer(pending_selected_entry.buffer);
+        }
+        pending_selected_entry = {
+            request_id = request_id;
+            buffer = buffer;
+            can_free_buffer = can_free_buffer;
+            start_line = start_line;
+            selected_line = selected_line;
+        }
+        has_pending_selected_entry = true;
+    }
+    else if can_free_buffer {
+        free_buffer(buffer);
+    }
+    semaphore_release(&selected_entry_mutex);
+
+    trigger_window_update();
 }
 
 #private
@@ -219,35 +243,21 @@ draw_list_entries() {
     initial_y += global_font_config.line_height;
 
     if entries.length == 0 {
-        if selected_entry.can_free_buffer {
-            free_buffer(selected_entry.buffer);
-        }
-        selected_entry = {
-            key = -1;
-            buffer = null;
-            can_free_buffer = true;
-            start_line = 0;
-            selected_line = -1;
-        }
+        reset_selected_entry();
         return;
     }
 
     list.selected_index = clamp(list.selected_index, 0, entries.length - 1);
     if entries[list.selected_index].key != selected_entry.key {
-        if selected_entry.can_free_buffer {
-            free_buffer(selected_entry.buffer);
-        }
-        selected_entry = {
-            key = entries[list.selected_index].key;
-            buffer = null;
-            can_free_buffer = true;
-            start_line = 0;
-            selected_line = -1;
-        }
+        request_id := reset_selected_entry(entries[list.selected_index].key);
 
         if list.load_entry != null {
+            request := new<SelectedEntryRequest>();
+            request.key = selected_entry.key;
+            request.request_id = request_id;
+
             load_entry_data: JobData;
-            load_entry_data.pointer = &selected_entry;
+            load_entry_data.pointer = request;
             queue_work(&low_priority_queue, list.load_entry, load_entry_data);
         }
     }
@@ -285,6 +295,7 @@ draw_list_entries() {
 }
 
 draw_selected_entry() {
+    apply_pending_selected_entry();
     if selected_entry.buffer == null return;
 
     line_number: u32 = 1;
@@ -334,5 +345,61 @@ interface ListEntrySelect(int key)
 interface ListEntryAction(int key)
 interface ListCleanup()
 
+u64 reset_selected_entry(int key = -1) {
+    semaphore_wait(&selected_entry_mutex);
+    selected_entry_request_id++;
+    request_id := selected_entry_request_id;
+    if has_pending_selected_entry && pending_selected_entry.can_free_buffer {
+        free_buffer(pending_selected_entry.buffer);
+    }
+    has_pending_selected_entry = false;
+    pending_selected_entry.buffer = null;
+    semaphore_release(&selected_entry_mutex);
+
+    if selected_entry.can_free_buffer {
+        free_buffer(selected_entry.buffer);
+    }
+    selected_entry = {
+        key = key;
+        request_id = request_id;
+        buffer = null;
+        can_free_buffer = false;
+        start_line = 0;
+        selected_line = -1;
+    }
+
+    return request_id;
+}
+
+apply_pending_selected_entry() {
+    semaphore_wait(&selected_entry_mutex);
+    defer semaphore_release(&selected_entry_mutex);
+
+    if has_pending_selected_entry {
+        if pending_selected_entry.request_id == selected_entry_request_id {
+            if selected_entry.can_free_buffer {
+                free_buffer(selected_entry.buffer);
+            }
+            selected_entry = {
+                buffer = pending_selected_entry.buffer;
+                can_free_buffer = pending_selected_entry.can_free_buffer;
+                start_line = pending_selected_entry.start_line;
+                selected_line = pending_selected_entry.selected_line;
+            }
+        }
+        else if pending_selected_entry.can_free_buffer {
+            free_buffer(pending_selected_entry.buffer);
+        }
+
+        has_pending_selected_entry = false;
+        pending_selected_entry.buffer = null;
+    }
+}
+
 list: ListData;
 selected_entry: SelectedEntry;
+
+pending_selected_entry: SelectedEntry;
+has_pending_selected_entry: bool;
+selected_entry_request_id: u64;
+selected_entry_mutex: Semaphore;

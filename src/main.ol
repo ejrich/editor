@@ -365,7 +365,9 @@ init_subsystems() {
     init_clipboard();
     init_graphics();
     init_text();
+    init_list();
     init_search();
+    init_source_control();
 }
 
 deinit_subsystems() {

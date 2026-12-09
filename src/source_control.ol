@@ -1,3 +1,7 @@
+init_source_control() {
+    create_semaphore(&status_mutex, initial_value = 1);
+}
+
 enum SourceControl {
     None;
     Git;
@@ -23,12 +27,19 @@ source_control_status() {
 
     if !string_is_empty(list_title) {
         // Free the existing entries before loading
-        each entry in status_entries {
-            free_allocation(entry.name.data);
+        semaphore_wait(&status_mutex);
+        free_status_entry_array(&status_entries);
+        if has_pending_status {
+            free_status_entry_array(&pending_status_entries);
+            has_pending_status = false;
         }
+        semaphore_release(&status_mutex);
 
-        status_entries.length = 0;
         filtered_status_entries.length = 0;
+        if !string_is_empty(status_filter) {
+            free_allocation(status_filter.data);
+            status_filter = empty_string;
+        }
         loading_status = true;
 
         queue_work(&low_priority_queue, load_status);
@@ -103,14 +114,24 @@ source_control_commit(string message) {
 #private
 
 loading_status: bool;
+status_mutex: Semaphore;
+has_pending_status: bool;
+pending_status_entries: Array<ListEntry>;
+
+free_status_entry_array(Array<ListEntry>* entries) {
+    each entry in *entries {
+        free_allocation(entry.name.data);
+    }
+    free_allocation(entries.data);
+    entries.length = 0;
+    entries.data = null;
+}
 
 load_status(int index, JobData data) {
-    if !string_is_empty(status_filter) {
-        free_allocation(status_filter.data);
+    defer {
+        loading_status = false;
+        trigger_window_update();
     }
-    status_filter = empty_string;
-
-    defer loading_status = false;
 
     status_buffer: Buffer*;
     workspace := get_workspace();
@@ -129,14 +150,27 @@ load_status(int index, JobData data) {
     }
 
     defer free_buffer(status_buffer);
-    get_status_result_count(status_buffer);
 
-    i := 0;
+    result_count := 0;
     line := status_buffer.lines;
     while line {
         if line.length {
+            result_count++;
+        }
+        line = line.next;
+    }
+
+    new_entries: Array<ListEntry>;
+    if result_count > 0 {
+        array_resize(&new_entries, result_count, allocate);
+    }
+
+    i := 0;
+    line = status_buffer.lines;
+    while line {
+        if line.length {
             file, status := line_to_entry(line, i);
-            status_entries[i] = {
+            new_entries[i] = {
                 key = i;
                 name = file;
                 value1 = status;
@@ -146,8 +180,13 @@ load_status(int index, JobData data) {
         line = line.next;
     }
 
-    apply_status_filter();
-    trigger_window_update();
+    semaphore_wait(&status_mutex);
+    if has_pending_status {
+        free_status_entry_array(&pending_status_entries);
+    }
+    pending_status_entries = new_entries;
+    has_pending_status = true;
+    semaphore_release(&status_mutex);
 }
 
 status_entries: Array<ListEntry>;
@@ -158,31 +197,30 @@ filtered_status_entries: Array<ListEntry>;
 entries_reserved := 0;
 entries_block_size := 50; #const
 
-get_status_result_count(Buffer* buffer) {
-    result_count := 0;
-    line := buffer.lines;
-    while line {
-        if line.length {
-            result_count++;
-        }
-        line = line.next;
+apply_pending_status_entries() {
+    swapped: bool;
+    semaphore_wait(&status_mutex);
+    if has_pending_status {
+        free_status_entry_array(&status_entries);
+        status_entries = pending_status_entries;
+        pending_status_entries.length = 0;
+        pending_status_entries.data = null;
+        has_pending_status = false;
+        swapped = true;
     }
+    semaphore_release(&status_mutex);
 
-    prepare_status_entries(result_count);
-}
+    if swapped {
+        if status_entries.length > entries_reserved {
+            while entries_reserved < status_entries.length {
+                entries_reserved += entries_block_size;
+            }
 
-prepare_status_entries(int count) {
-    if count > entries_reserved {
-        while entries_reserved < count {
-            entries_reserved += entries_block_size;
+            reallocate_array(&filtered_status_entries, entries_reserved);
         }
 
-        reallocate_array(&status_entries, entries_reserved);
-        reallocate_array(&filtered_status_entries, entries_reserved);
+        apply_status_filter();
     }
-
-    status_entries.length = count;
-    filtered_status_entries.length = count;
 }
 
 string, u32 line_to_entry(BufferLine* line, int status_index) {
@@ -246,17 +284,29 @@ string, u32 line_to_entry(BufferLine* line, int status_index) {
 }
 
 Array<ListEntry> get_status_entries() {
+    apply_pending_status_entries();
     return filtered_status_entries;
 }
 
 int get_total_status_entries() {
+    apply_pending_status_entries();
     return status_entries.length;
 }
 
 load_diff(int thread, JobData data) {
-    entry := cast(SelectedEntry*, data.pointer);
-    key := entry.key;
-    file := status_entries[key].name;
+    request := cast(SelectedEntryRequest*, data.pointer);
+    defer free_allocation(request);
+
+    key := request.key;
+    file: string;
+    semaphore_wait(&status_mutex);
+    if key >= 0 && key < status_entries.length {
+        file = copy_string(status_entries[key].name);
+    }
+    semaphore_release(&status_mutex);
+
+    if string_is_empty(file) return;
+    defer free_allocation(file.data);
 
     command: string;
     workspace := get_workspace();
@@ -277,14 +327,7 @@ load_diff(int thread, JobData data) {
     diff_buffer := run_command_and_save_to_buffer(command);
     diff_buffer.syntax = get_syntax_for_extension("diff");
 
-    if key == entry.key {
-        entry.buffer = diff_buffer;
-    }
-    else {
-        free_buffer(diff_buffer);
-    }
-
-    trigger_window_update();
+    set_pending_selected_entry(request.request_id, diff_buffer, true);
 }
 
 change_filter(string filter) {

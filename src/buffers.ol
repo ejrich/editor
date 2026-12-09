@@ -4668,16 +4668,14 @@ int get_open_buffer_count() {
 }
 
 get_buffer(int thread, JobData data) {
-    entry := cast(SelectedEntry*, data.pointer);
-    key := entry.key;
-    entry.can_free_buffer = false;
+    request := cast(SelectedEntryRequest*, data.pointer);
+    defer free_allocation(request);
 
+    key := request.key;
     workspace := get_workspace();
     if key >= 0 && key < workspace.buffers.length {
-        entry.buffer = &workspace.buffers[key];
+        set_pending_selected_entry(request.request_id, &workspace.buffers[key], false);
     }
-
-    trigger_window_update();
 }
 
 change_buffer_filter(string filter) {
