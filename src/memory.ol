@@ -387,21 +387,9 @@ init_small_arena() {
 
 bool, void* try_small_allocation() {
     while small_arena.used < small_arena.size {
-        /*
-        each i in small_block_count {
-            block: SmallMemoryBlock* = small_arena.data + (total_block_size * i);
-            if !block.used && compare_exchange(&block.used, true, false) == false {
-                atomic_increment(&small_arena.used);
-
-                result: void* = block + 1;
-                clear_memory(result, small_block_size);
-
-                return true, result;
-            }
-        }
-        */
-
         first_unused := small_arena.first_unused;
+        if first_unused >= small_arena.size break;
+
         block: SmallMemoryBlock* = small_arena.data + (total_block_size * first_unused);
         if !compare_exchange(&block.used, true, false) {
             atomic_increment(&small_arena.used);
@@ -410,12 +398,17 @@ bool, void* try_small_allocation() {
 
             semaphore_wait(&small_arena.first_unused_mutex);
             if block.index == small_arena.first_unused {
+                found := false;
                 each i in small_arena.first_unused + 1..small_arena.last_unused {
                     candidate_block: SmallMemoryBlock* = small_arena.data + (total_block_size * i);
                     if !candidate_block.used {
                         small_arena.first_unused = i;
+                        found = true;
                         break;
                     }
+                }
+                if !found {
+                    small_arena.first_unused = small_arena.size;
                 }
             }
 
@@ -423,8 +416,7 @@ bool, void* try_small_allocation() {
             return true, result;
         }
 
-        while true {
-            if small_arena.first_unused != first_unused break;
+        while small_arena.first_unused == first_unused && small_arena.used < small_arena.size && block.used {
         }
     }
 

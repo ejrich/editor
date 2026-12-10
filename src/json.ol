@@ -568,6 +568,11 @@ u64 parse_json_value(string text, u64 i, void* pointer, TypeInfo* type_info) {
             if text[i] == 'n' {
                 i, value = get_next_json_value(text, i);
             }
+            else if text[i] == '{' {
+                i, value = get_raw_json_object(text, i);
+                string_pointer := cast(string*, pointer);
+                *string_pointer = value;
+            }
             else {
                 assert(text[i] == '"', "JSON string value does not begin with '\"'\n");
                 i, value = get_json_string(text, i, true);
@@ -725,6 +730,37 @@ u64, string get_json_string(string text, u64 i, bool replace = false) {
         i++;
     }
 
+    return i, result;
+}
+
+u64, string get_raw_json_object(string text, u64 i) {
+    start := i;
+    i++;
+    depth := 0;
+
+    while i < text.length {
+        char := text[i];
+        if char == '"' {
+            _: string;
+            i, _ = get_json_string(text, i);
+        }
+        else {
+            if char == '{' {
+                depth++;
+            }
+            else if char == '}' {
+                if depth == 0 {
+                    i++;
+                    break;
+                }
+                depth--;
+            }
+
+            i++;
+        }
+    }
+
+    result: string = { length = i - start; data = text.data + start; }
     return i, result;
 }
 

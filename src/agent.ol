@@ -721,6 +721,8 @@ struct AgentResponseState {
     google_event: GoogleInteractionEvent;
     pending_call_name: string;
     pending_call_id: string;
+    pending_call_arguments: Array<u8>;
+    pending_call_arguments_length: u64;
 }
 
 reset_response_state(AgentResponseState* state) {
@@ -748,6 +750,13 @@ reset_response_state(AgentResponseState* state) {
         state.pending_call_name = empty_string;
         state.pending_call_id = empty_string;
     }
+
+    if state.pending_call_arguments.length {
+        free_allocation(state.pending_call_arguments.data);
+        state.pending_call_arguments.length = 0;
+        state.pending_call_arguments.data = null;
+    }
+    state.pending_call_arguments_length = 0;
 
     state.openai_event = OpenAIResponseEvent.None;
     state.google_event = GoogleInteractionEvent.None;
@@ -796,6 +805,8 @@ string build_models_request(Workspace* workspace, AgentSettings setting, string 
     switch setting.type {
         case AgentType.OpenAI;
             return build_openai_models_request(workspace, setting, domain);
+        case AgentType.Google;
+            return build_google_models_request(workspace, setting, domain);
     }
 
     return empty_string;
@@ -805,6 +816,8 @@ parse_models_response(AgentType type, u32 api_index, string body) {
     switch type {
         case AgentType.OpenAI;
             parse_openai_models_response(api_index, body);
+        case AgentType.Google;
+            parse_google_models_response(api_index, body);
     }
 }
 
@@ -813,6 +826,8 @@ string build_agent_request(Workspace* workspace, AgentModel model, string domain
     switch model_settings.type {
         case AgentType.OpenAI;
             return build_openai_request(workspace, model, domain, response_id, message);
+        case AgentType.Google;
+            return build_google_request(workspace, model, domain, response_id, message);
     }
 
     return empty_string;
@@ -823,6 +838,8 @@ string build_function_call_results_request(Workspace* workspace, AgentModel mode
     switch model_settings.type {
         case AgentType.OpenAI;
             return build_openai_function_call_results_request(workspace, model, domain, response_id, results);
+        case AgentType.Google;
+            return build_google_function_call_results_request(workspace, model, domain, response_id, results);
     }
 
     return empty_string;
@@ -832,6 +849,8 @@ parse_agent_response(Workspace* workspace, AgentType type, string body, AgentRes
     switch type {
         case AgentType.OpenAI;
             parse_openai_response(workspace, body, state);
+        case AgentType.Google;
+            parse_google_response(workspace, body, state);
     }
 }
 
@@ -839,6 +858,8 @@ parse_agent_stream_chunk(Workspace* workspace, AgentType type, string chunk, Age
     switch type {
         case AgentType.OpenAI;
             parse_openai_stream_chunk(workspace, chunk, state);
+        case AgentType.Google;
+            parse_google_stream_chunk(workspace, chunk, state);
     }
 }
 
@@ -1036,13 +1057,12 @@ bool send_agent_request(Workspace* workspace, bool use_ssl, string domain, strin
         workspace.agent_data.socket = socket;
 
         if use_ssl {
-            init_ssl();
             if workspace.agent_data.ssl != null {
                 SSL_free(workspace.agent_data.ssl);
                 workspace.agent_data.ssl = null;
             }
 
-            ssl_success, ssl := connect_socket_openssl(socket, domain, ssl_context);
+            ssl_success, ssl := connect_ssl(socket, domain);
             if !ssl_success {
                 close_and_clear_socket(workspace, use_ssl);
                 workspace.agent_data.status = AgentStatus.UnableToConnect;
@@ -1142,6 +1162,518 @@ OpenAIResponseEvent parse_openai_event_name(string chunk) {
     return event;
 }
 
+
+// Google API
+string build_google_models_request(Workspace* workspace, AgentSettings setting, string domain) {
+    headers: Array<HTTPHeader>[1];
+    request: HTTPRequest = {
+        version = HTTPVersion.HTTP1_1;
+        method = HTTPMethod.GET;
+        connection = HTTPConnection.Close;
+        resource = "/v1beta/models?pageSize=1000";
+        host = domain;
+    }
+
+    if !string_is_empty(setting.token) {
+        headers[0] = { name = "x-goog-api-key"; value = setting.token; }
+        request.headers = headers;
+    }
+
+    return serialize_http_request(request, allocate_from_request_buffer, workspace);
+}
+
+parse_google_models_response(u32 api_index, string body) {
+    model_list := parse_json<GoogleModelResponse>(body);
+    agent_model: AgentModel = { api = api_index; }
+
+    each model in model_list.models {
+        supports_generation := false;
+        each method in model.supportedGenerationMethods {
+            if method == "generateContent" {
+                supports_generation = true;
+                break;
+            }
+        }
+
+        if model.supportedGenerationMethods.length {
+            free_allocation(model.supportedGenerationMethods.data);
+        }
+
+        if supports_generation {
+            model_name := model.name;
+            if starts_with(model_name, "models/") {
+                model_name.length -= 7;
+                model_name.data += 7;
+            }
+
+            if !string_is_empty(model_name) {
+                allocate_strings(&model_name);
+                agent_model.name = model_name;
+                array_insert(&models, agent_model, allocate, reallocate);
+            }
+        }
+    }
+
+    if model_list.models.length {
+        free_allocation(model_list.models.data);
+    }
+}
+
+string build_google_function_call_results_request(Workspace* workspace, AgentModel model, string domain, string response_id, Array<FunctionCallResult> results) {
+    function_call_results: Array<GoogleInteractionContent>[results.length];
+
+    each result, i in results {
+        function_call_results[i] = {
+            type = GoogleInteractionContentType.function_result;
+            name = result.name;
+            call_id = result.call_id;
+            result = result.output;
+        }
+    }
+
+    return build_google_request(workspace, model, domain, response_id, function_call_results);
+}
+
+string build_google_request(Workspace* workspace, AgentModel model, string domain, string response_id, string message = empty_string, Params<GoogleInteractionContent> function_call_results) {
+    interaction_request: GoogleInteractionRequest = {
+        model = model.name;
+        system_instruction = agent_system_instructions;
+        input = message;
+        input_contents = function_call_results;
+        generation_config = {
+            thinking_summaries = GoogleInteractionThinkingSummaries.auto;
+        }
+        tools = tool_schemas;
+        stream = true;
+        store = true;
+    }
+
+    if !string_is_empty(response_id) {
+        interaction_request.previous_interaction_id = response_id;
+    }
+
+    body := serialize_json(interaction_request, &workspace.agent_data.request_body_buffer);
+
+    model_settings := agent_settings[model.api];
+
+    headers: Array<HTTPHeader>[1];
+    request: HTTPRequest = {
+        version = HTTPVersion.HTTP1_1;
+        method = HTTPMethod.POST;
+        connection = HTTPConnection.KeepAlive;
+        resource = "/v1beta/interactions";
+        host = domain;
+        content_type = "application/json";
+        body = body;
+    }
+
+    if !string_is_empty(model_settings.token) {
+        headers[0] = { name = "x-goog-api-key"; value = model_settings.token; }
+        request.headers = headers;
+    }
+
+    return serialize_http_request(request, allocate_from_request_buffer, workspace);
+}
+
+parse_google_response(Workspace* workspace, string body, AgentResponseState* state) {
+    response_object := parse_json<GoogleInteraction>(body);
+    if !string_is_empty(response_object.id) {
+        if !string_is_empty(state.response_id) {
+            free_allocation(state.response_id.data);
+        }
+        allocate_strings(&response_object.id);
+        state.response_id = response_object.id;
+    }
+
+    each step in response_object.steps {
+        switch step.type {
+            case GoogleInteractionStepType.model_output; {
+                if !string_is_empty(step.text) {
+                    add_to_agent_buffer(workspace, step.text);
+                    add_agent_buffer_new_lines(workspace, 1);
+                }
+                each content in step.content {
+                    if content.type == GoogleInteractionContentType.text && !string_is_empty(content.text) {
+                        add_to_agent_buffer(workspace, content.text);
+                        add_agent_buffer_new_lines(workspace, 1);
+                    }
+                    if content.summary.length {
+                        free_allocation(content.summary.data);
+                    }
+                }
+            }
+            case GoogleInteractionStepType.thought; {
+                if !string_is_empty(step.text) {
+                    add_to_agent_buffer(workspace, step.text, BufferLineFlags.Thinking);
+                    add_agent_buffer_new_lines(workspace, 2);
+                }
+                each content in step.content {
+                    if !string_is_empty(content.text) {
+                        add_to_agent_buffer(workspace, content.text, BufferLineFlags.Thinking);
+                        add_agent_buffer_new_lines(workspace, 2);
+                    }
+                    each summary in content.summary {
+                        if !string_is_empty(summary.text) {
+                            add_to_agent_buffer(workspace, summary.text, BufferLineFlags.Thinking);
+                            add_agent_buffer_new_lines(workspace, 2);
+                        }
+                    }
+                    if content.summary.length {
+                        free_allocation(content.summary.data);
+                    }
+                }
+            }
+            case GoogleInteractionStepType.function_call; {
+                call_id := step.call_id;
+                if string_is_empty(call_id) call_id = step.id;
+                arguments := step.arguments;
+                if string_is_empty(arguments) arguments = "{}";
+
+                allocate_strings(&step.name, &call_id);
+                allocate_strings(&arguments);
+                function_call: FunctionCall = {
+                    name = step.name;
+                    call_id = call_id;
+                    arguments = arguments;
+                }
+                array_insert(&state.function_calls, function_call, allocate, reallocate);
+            }
+        }
+
+        if step.content.length {
+            free_allocation(step.content.data);
+        }
+    }
+
+    if response_object.steps.length {
+        free_allocation(response_object.steps.data);
+    }
+
+    each output in response_object.outputs {
+        switch output.type {
+            case GoogleInteractionContentType.text; {
+                if !string_is_empty(output.text) {
+                    add_to_agent_buffer(workspace, output.text);
+                    add_agent_buffer_new_lines(workspace, 1);
+                }
+            }
+            case GoogleInteractionContentType.thought; {
+                if !string_is_empty(output.text) {
+                    add_to_agent_buffer(workspace, output.text, BufferLineFlags.Thinking);
+                    add_agent_buffer_new_lines(workspace, 2);
+                }
+                each summary in output.summary {
+                    if !string_is_empty(summary.text) {
+                        add_to_agent_buffer(workspace, summary.text, BufferLineFlags.Thinking);
+                        add_agent_buffer_new_lines(workspace, 2);
+                    }
+                }
+            }
+            case GoogleInteractionContentType.function_call; {
+                call_id := output.call_id;
+                if string_is_empty(call_id) call_id = output.id;
+                arguments := output.arguments;
+                if string_is_empty(arguments) arguments = "{}";
+
+                allocate_strings(&output.name, &call_id);
+                allocate_strings(&arguments);
+                function_call: FunctionCall = {
+                    name = output.name;
+                    call_id = call_id;
+                    arguments = arguments;
+                }
+                array_insert(&state.function_calls, function_call, allocate, reallocate);
+            }
+        }
+
+        if output.summary.length {
+            free_allocation(output.summary.data);
+        }
+    }
+
+    if response_object.outputs.length {
+        free_allocation(response_object.outputs.data);
+    }
+
+    workspace.agent_data.context = response_object.usage.total_tokens;
+}
+
+parse_google_stream_chunk(Workspace* workspace, string chunk, AgentResponseState* state) {
+    pos: u64 = 0;
+    while pos < chunk.length {
+        line_start := pos;
+        while pos < chunk.length && chunk[pos] != '\n' {
+            pos++;
+        }
+
+        line_end := pos;
+        if line_end > line_start && chunk[line_end - 1] == '\r' {
+            line_end--;
+        }
+        if pos < chunk.length && chunk[pos] == '\n' {
+            pos++;
+        }
+
+        line: string = { length = line_end - line_start; data = chunk.data + line_start; }
+        if line.length == 0 continue;
+
+        if starts_with(line, "event: ") {
+            event_name: string = { length = line.length - 7; data = line.data + 7; }
+            state.google_event = parse_google_event_name(event_name);
+        }
+        else if starts_with(line, "data: ") {
+            payload: string = { length = line.length - 6; data = line.data + 6; }
+            if payload == "[DONE]" continue;
+
+            event_data := parse_json<GoogleInteractionEventData>(line, 6);
+            event := state.google_event;
+            if !string_is_empty(event_data.event_type) {
+                event = parse_google_event_name(event_data.event_type);
+            }
+
+            switch event {
+                case GoogleInteractionEvent.InteractionCreated;
+                case GoogleInteractionEvent.InteractionStart; {
+                    if !string_is_empty(event_data.interaction.id) {
+                        if !string_is_empty(state.response_id) {
+                            free_allocation(state.response_id.data);
+                        }
+                        allocate_strings(&event_data.interaction.id);
+                        state.response_id = event_data.interaction.id;
+                    }
+                }
+                case GoogleInteractionEvent.StepStart; {
+                    if event_data.step.type == GoogleInteractionStepType.function_call {
+                        if !string_is_empty(state.pending_call_name) {
+                            free_allocation(state.pending_call_name.data);
+                        }
+                        call_id := event_data.step.call_id;
+                        if string_is_empty(call_id) call_id = event_data.step.id;
+                        allocate_strings(&event_data.step.name, &call_id);
+                        state.pending_call_name = event_data.step.name;
+                        state.pending_call_id = call_id;
+                        state.pending_call_arguments_length = 0;
+                    }
+                }
+                case GoogleInteractionEvent.ContentStart; {
+                    if event_data.content.type == GoogleInteractionContentType.function_call {
+                        if !string_is_empty(state.pending_call_name) {
+                            free_allocation(state.pending_call_name.data);
+                        }
+                        call_id := event_data.content.call_id;
+                        if string_is_empty(call_id) call_id = event_data.content.id;
+                        allocate_strings(&event_data.content.name, &call_id);
+                        state.pending_call_name = event_data.content.name;
+                        state.pending_call_id = call_id;
+                        state.pending_call_arguments_length = 0;
+                    }
+                }
+                case GoogleInteractionEvent.StepDelta;
+                case GoogleInteractionEvent.ContentDelta; {
+                    switch event_data.delta.type {
+                        case GoogleInteractionDeltaType.thought_summary; {
+                            thought_text := event_data.delta.content.text;
+                            if string_is_empty(thought_text) thought_text = event_data.delta.text;
+                            if !string_is_empty(thought_text) {
+                                workspace.agent_data.status = AgentStatus.Thinking;
+                                add_to_agent_buffer(workspace, thought_text, BufferLineFlags.Thinking);
+                            }
+                        }
+                        case GoogleInteractionDeltaType.text; {
+                            if !string_is_empty(event_data.delta.text) {
+                                workspace.agent_data.status = AgentStatus.Outputting;
+                                add_to_agent_buffer(workspace, event_data.delta.text);
+                            }
+                        }
+                        case GoogleInteractionDeltaType.function_call; {
+                            if !string_is_empty(event_data.delta.arguments) {
+                                name := event_data.delta.name;
+                                call_id := event_data.delta.call_id;
+                                if string_is_empty(call_id) call_id = event_data.delta.id;
+
+                                if !string_is_empty(name) {
+                                    allocate_strings(&name, &call_id);
+                                    if !string_is_empty(state.pending_call_name) {
+                                        free_allocation(state.pending_call_name.data);
+                                        state.pending_call_name = empty_string;
+                                        state.pending_call_id = empty_string;
+                                    }
+                                }
+                                else {
+                                    name = state.pending_call_name;
+                                    call_id = state.pending_call_id;
+                                    state.pending_call_name = empty_string;
+                                    state.pending_call_id = empty_string;
+                                }
+
+                                arguments := event_data.delta.arguments;
+                                allocate_strings(&arguments);
+                                function_call: FunctionCall = {
+                                    name = name;
+                                    call_id = call_id;
+                                    arguments = arguments;
+                                }
+                                array_insert(&state.function_calls, function_call, allocate, reallocate);
+                                state.pending_call_arguments_length = 0;
+                            }
+                            else {
+                                if !string_is_empty(event_data.delta.name) {
+                                    if !string_is_empty(state.pending_call_name) {
+                                        free_allocation(state.pending_call_name.data);
+                                    }
+                                    call_id := event_data.delta.call_id;
+                                    if string_is_empty(call_id) call_id = event_data.delta.id;
+                                    allocate_strings(&event_data.delta.name, &call_id);
+                                    state.pending_call_name = event_data.delta.name;
+                                    state.pending_call_id = call_id;
+                                }
+
+                                if !string_is_empty(event_data.delta.partial_arguments) {
+                                    append_pending_arguments(state, event_data.delta.partial_arguments);
+                                }
+                                else if !string_is_empty(event_data.delta.arguments_delta) {
+                                    append_pending_arguments(state, event_data.delta.arguments_delta);
+                                }
+                            }
+                        }
+                        case GoogleInteractionDeltaType.arguments; {
+                            if !string_is_empty(event_data.delta.partial_arguments) {
+                                append_pending_arguments(state, event_data.delta.partial_arguments);
+                            }
+                            else if !string_is_empty(event_data.delta.arguments_delta) {
+                                append_pending_arguments(state, event_data.delta.arguments_delta);
+                            }
+                            else if !string_is_empty(event_data.delta.arguments) {
+                                append_pending_arguments(state, event_data.delta.arguments);
+                            }
+                        }
+                    }
+                }
+                case GoogleInteractionEvent.StepStop;
+                case GoogleInteractionEvent.ContentStop; {
+                    if workspace.agent_data.status == AgentStatus.Thinking {
+                        workspace.agent_data.status = AgentStatus.ThinkingComplete;
+                        add_agent_buffer_new_lines(workspace, 2);
+                        trigger_window_update();
+                    }
+
+                    is_function_call := event_data.step.type == GoogleInteractionStepType.function_call ||
+                        event_data.content.type == GoogleInteractionContentType.function_call ||
+                        !string_is_empty(state.pending_call_name);
+
+                    if is_function_call {
+                        name := state.pending_call_name;
+                        call_id := state.pending_call_id;
+                        state.pending_call_name = empty_string;
+                        state.pending_call_id = empty_string;
+
+                        if string_is_empty(name) {
+                            if event_data.step.type == GoogleInteractionStepType.function_call {
+                                name = event_data.step.name;
+                                call_id = event_data.step.call_id;
+                                if string_is_empty(call_id) call_id = event_data.step.id;
+                            }
+                            else {
+                                name = event_data.content.name;
+                                call_id = event_data.content.call_id;
+                                if string_is_empty(call_id) call_id = event_data.content.id;
+                            }
+                            allocate_strings(&name, &call_id);
+                        }
+
+                        arguments: string;
+                        if !string_is_empty(event_data.step.arguments) {
+                            arguments = event_data.step.arguments;
+                        }
+                        else if !string_is_empty(event_data.content.arguments) {
+                            arguments = event_data.content.arguments;
+                        }
+                        else if state.pending_call_arguments_length {
+                            arguments = { length = state.pending_call_arguments_length; data = state.pending_call_arguments.data; }
+                        }
+                        else {
+                            arguments = "{}";
+                        }
+
+                        allocate_strings(&arguments);
+                        state.pending_call_arguments_length = 0;
+
+                        function_call: FunctionCall = {
+                            name = name;
+                            call_id = call_id;
+                            arguments = arguments;
+                        }
+                        array_insert(&state.function_calls, function_call, allocate, reallocate);
+                    }
+                }
+                case GoogleInteractionEvent.InteractionComplete;
+                case GoogleInteractionEvent.InteractionCompleted; {
+                    if !string_is_empty(event_data.interaction.id) {
+                        if !string_is_empty(state.response_id) {
+                            free_allocation(state.response_id.data);
+                        }
+                        allocate_strings(&event_data.interaction.id);
+                        state.response_id = event_data.interaction.id;
+                    }
+                    workspace.agent_data.context = event_data.interaction.usage.total_tokens;
+                    if state.function_calls.length == 0
+                        add_agent_buffer_new_lines(workspace, 1);
+                }
+                case GoogleInteractionEvent.Error; {
+                    if !string_is_empty(event_data.error.message) {
+                        log("Google interaction error (%): %\n", event_data.error.code, event_data.error.message);
+                    }
+                }
+            }
+
+            if event_data.step.content.length {
+                free_allocation(event_data.step.content.data);
+            }
+            if event_data.content.summary.length {
+                free_allocation(event_data.content.summary.data);
+            }
+        }
+    }
+}
+
+append_pending_arguments(AgentResponseState* state, string fragment) {
+    needed := state.pending_call_arguments_length + fragment.length;
+    if state.pending_call_arguments.length < needed {
+        new_size := (needed / 256 + 1) * 256;
+        resize_buffer(&state.pending_call_arguments, new_size);
+    }
+
+    memory_copy(state.pending_call_arguments.data + state.pending_call_arguments_length, fragment.data, fragment.length);
+    state.pending_call_arguments_length = needed;
+}
+
+GoogleInteractionEvent parse_google_event_name(string raw_name) {
+    start := 0;
+    while start < raw_name.length && is_whitespace(raw_name[start]) {
+        start++;
+    }
+
+    event_name: string = { data = raw_name.data + start; }
+    while start < raw_name.length && !is_whitespace(raw_name[start++]) {
+        event_name.length++;
+    }
+
+    if event_name == "interaction.created"        return GoogleInteractionEvent.InteractionCreated;
+    if event_name == "interaction.start"          return GoogleInteractionEvent.InteractionStart;
+    if event_name == "interaction.status_update"  return GoogleInteractionEvent.InteractionStatusUpdate;
+    if event_name == "interaction.complete"       return GoogleInteractionEvent.InteractionComplete;
+    if event_name == "interaction.completed"      return GoogleInteractionEvent.InteractionCompleted;
+    if event_name == "step.start"                 return GoogleInteractionEvent.StepStart;
+    if event_name == "step.delta"                 return GoogleInteractionEvent.StepDelta;
+    if event_name == "step.stop"                  return GoogleInteractionEvent.StepStop;
+    if event_name == "content.start"              return GoogleInteractionEvent.ContentStart;
+    if event_name == "content.delta"              return GoogleInteractionEvent.ContentDelta;
+    if event_name == "content.stop"               return GoogleInteractionEvent.ContentStop;
+    if event_name == "error"                      return GoogleInteractionEvent.Error;
+
+    return GoogleInteractionEvent.None;
+}
+
 // Models
 load_models_job(int thread, JobData data) {
     models_loaded = false;
@@ -1168,8 +1700,7 @@ load_models_job(int thread, JobData data) {
         if !success continue;
 
         if use_ssl {
-            init_ssl();
-            success, ssl = connect_socket_openssl(socket, domain, ssl_context);
+            success, ssl = connect_ssl(socket, domain);
             if !success {
                 close_socket(socket);
                 continue;
@@ -1193,9 +1724,19 @@ load_models_job(int thread, JobData data) {
         }
 
         carry := 0;
+        desired_buffer_size := 0;
+        response_parsed := false;
+        receiving_chunks := false;
+        chunked_body: Array<u8>;
+        chunked_body_length: u64 = 0;
+
         while true {
             if carry == workspace.agent_data.response_buffer.length {
                 resize_buffer(&workspace.agent_data.response_buffer, carry + 1000);
+            }
+            else if desired_buffer_size > workspace.agent_data.response_buffer.length {
+                resize_buffer(&workspace.agent_data.response_buffer, desired_buffer_size);
+                desired_buffer_size = 0;
             }
 
             received: bool;
@@ -1213,14 +1754,71 @@ load_models_job(int thread, JobData data) {
 
             response_text: string = { length = length + carry; data = workspace.agent_data.response_buffer.data; }
 
-            valid, index, response := parse_http_response(response_text);
-            if valid {
-                parse_models_response(setting.type, i, response.body);
-                break;
+            if !response_parsed {
+                valid, index, response := parse_http_response(response_text);
+                if valid {
+                    response_parsed = true;
+                    carry = 0;
+                    if response.transfer_encoding == "chunked" {
+                        receiving_chunks = true;
+                        response_text = { length = response_text.length - index; data = response_text.data + index; }
+                    }
+                    else {
+                        parse_models_response(setting.type, i, response.body);
+                        break;
+                    }
+                }
+                else {
+                    carry = response_text.length;
+                }
             }
-            else {
-                carry = response_text.length;
+
+            if receiving_chunks {
+                has_end_chunk := false;
+                pos: u64 = 0;
+                while pos < response_text.length {
+                    valid, index, chunk_size := http_get_chunk_size(response_text, pos);
+                    if !valid || chunk_size >= response_text.length || index + chunk_size >= response_text.length {
+                        carry = response_text.length - pos;
+                        memory_copy(workspace.agent_data.response_buffer.data, response_text.data + pos, carry);
+
+                        needed := index - pos + chunk_size;
+                        if workspace.agent_data.response_buffer.length < needed {
+                            desired_buffer_size = (needed / 1000 + 1) * 1000;
+                        }
+                        break;
+                    }
+
+                    carry = 0;
+                    pos = index;
+
+                    if chunk_size {
+                        needed_body := chunked_body_length + chunk_size;
+                        if chunked_body.length < needed_body {
+                            new_size := (needed_body / 4096 + 1) * 4096;
+                            resize_buffer(&chunked_body, new_size);
+                        }
+
+                        memory_copy(chunked_body.data + chunked_body_length, response_text.data + pos, chunk_size);
+                        chunked_body_length = needed_body;
+                        pos += chunk_size + 2;
+                    }
+                    else {
+                        has_end_chunk = true;
+                        break;
+                    }
+                }
+
+                if has_end_chunk {
+                    body: string = { length = chunked_body_length; data = chunked_body.data; }
+                    parse_models_response(setting.type, i, body);
+                    break;
+                }
             }
+        }
+
+        if chunked_body.length {
+            free_allocation(chunked_body.data);
         }
 
         close_socket(socket);
@@ -1499,12 +2097,40 @@ ssl_initializing := false;
 ssl_initialized := false;
 ssl_context: SSL_CTX*;
 
+bool, SSL* connect_ssl(Socket socket, string domain) {
+    init_ssl();
+
+    hostname := domain;
+    allocate_strings(true, &hostname);
+    defer free_allocation(hostname.data);
+
+    return connect_socket_openssl(socket, hostname, ssl_context);
+}
+
 init_ssl() {
     if !ssl_initialized {
         if !ssl_initializing && !compare_exchange(&ssl_initializing, true, false) {
             CRYPTO_set_mem_functions(CRYPTO_malloc_impl, CRYPTO_realloc_impl, CRYPTO_free_impl);
 
-            cacert := temp_string(get_program_directory(), "/cacert.pem");
+            cacert: string;
+            #if os == OS.Linux {
+                if file_exists("/etc/ssl/certs/ca-certificates.crt") {
+                    cacert = "/etc/ssl/certs/ca-certificates.crt";
+                }
+                else if file_exists("/etc/pki/tls/certs/ca-bundle.crt") {
+                    cacert = "/etc/pki/tls/certs/ca-bundle.crt";
+                }
+                else if file_exists("/etc/ssl/cert.pem") {
+                    cacert = "/etc/ssl/cert.pem";
+                }
+                else {
+                    cacert = temp_string(get_program_directory(), "/cacert.pem");
+                }
+            }
+            #if os == OS.Windows {
+                cacert = temp_string(get_program_directory(), "/cacert.pem");
+            }
+
             ssl_context = initialize_openssl(OpenSSLMethod.Client, cacert);
             assert(ssl_context != null, "Unable to initialize OpenSSL context");
 
