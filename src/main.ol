@@ -35,7 +35,15 @@ main() {
         }
     }
     else {
-        open_files_list();
+        workspace := get_workspace();
+        home_directory := get_environment_variable(home_environment_variable, temp_allocate);
+        while home_directory.length > 1 && (home_directory[home_directory.length - 1] == '/' || home_directory[home_directory.length - 1] == '\\') {
+            home_directory.length--;
+        }
+
+        if workspace.directory != home_directory {
+            open_files_list();
+        }
     }
 
     trigger_window_update();
