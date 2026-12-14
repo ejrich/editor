@@ -242,21 +242,6 @@ string, bool open_models_list_command() {
     return empty_string, false;
 }
 
-[command, agent_message]
-string, bool send_agent_message_command(string message) {
-    allocate_strings(&message);
-    workspace := get_workspace();
-
-    data: JobData;
-    data.multiple = {
-        value1 = message;
-        value2 = workspace;
-    }
-    queue_work(&low_priority_queue, send_agent_message, data);
-
-    return empty_string, false;
-}
-
 [command, cancel_agent]
 string, bool cancel_agent_command() {
     workspace := get_workspace();

@@ -70,6 +70,56 @@ enum AgentStatus {
     Done;
 }
 
+bool send_agent_buffer_message() {
+    buffer_window, buffer := get_current_window_and_buffer();
+    workspace := get_workspace();
+    if buffer != &workspace.agent_data.buffer return false;
+
+    if buffer.read_only return true;
+
+    model_index := workspace.agent_data.model;
+    if model_index < 0 || model_index >= models.length || !models_loaded return true;
+
+    if edit_mode == EditMode.Insert || edit_mode == EditMode.BlockInsert {
+        end_insert_mode();
+    }
+    edit_mode = EditMode.Normal;
+
+    message := record_change_lines(buffer, buffer.write_start_line, buffer.line_count - 1);
+    has_content := false;
+    each i in message.length {
+        if !is_whitespace(message[i]) {
+            has_content = true;
+            break;
+        }
+    }
+
+    if !has_content {
+        if message.length free_allocation(message.data);
+        return true;
+    }
+
+    line := get_buffer_line(buffer, buffer.write_start_line);
+    each _ in buffer.write_start_line..buffer.line_count - 1 {
+        if line == null break;
+        line.flags = BufferLineFlags.Message;
+        line = line.next;
+    }
+
+    add_agent_buffer_new_lines(workspace, 2);
+    buffer.read_only = true;
+    clear_buffer_changes(buffer);
+
+    data: JobData;
+    data.multiple = {
+        value1 = message;
+        value2 = workspace;
+    }
+    queue_work(&low_priority_queue, send_agent_message, data);
+
+    return true;
+}
+
 send_agent_message(int thread, JobData data) {
     defer trigger_window_update();
 
@@ -81,21 +131,26 @@ send_agent_message(int thread, JobData data) {
     defer semaphore_release(&workspace.agent_data.request_mutex);
 
     model_index := workspace.agent_data.model;
-    if model_index < 0 || model_index >= models.length || !models_loaded return;
+    if model_index < 0 || model_index >= models.length || !models_loaded {
+        workspace.agent_data.buffer.read_only = false;
+        return;
+    }
 
     workspace.agent_data.buffer.read_only = true;
     clear_buffer_changes(&workspace.agent_data.buffer);
     defer {
-        workspace.agent_data.buffer.read_only = false;
+        end_line := get_buffer_line(&workspace.agent_data.buffer, workspace.agent_data.buffer.line_count - 1);
+        if end_line.length > 0 {
+            add_agent_buffer_new_lines(workspace, 2);
+        }
+        else if end_line.previous != null && end_line.previous.length > 0 {
+            add_agent_buffer_new_lines(workspace, 1);
+        }
         workspace.agent_data.buffer.write_start_line = workspace.agent_data.buffer.line_count - 1;
+        workspace.agent_data.buffer.read_only = false;
     }
 
     workspace.agent_data.status = AgentStatus.Ready;
-
-    if workspace.agent_data.buffer.line_count > 1
-        add_agent_buffer_new_lines(workspace, 1);
-    add_to_agent_buffer(workspace, message, BufferLineFlags.Message);
-    add_agent_buffer_new_lines(workspace, 2);
 
     model := models[model_index];
     model_settings := agent_settings[model.api];
@@ -115,6 +170,8 @@ send_agent_message(int thread, JobData data) {
 
     response_parsed := false;
     receiving_chunks := false;
+    server_closing := false;
+    retried := false;
     carry := 0;
     desired_buffer_size := 0;
 
@@ -137,16 +194,25 @@ send_agent_message(int thread, JobData data) {
         else {
             length_s32: s32;
             received, length_s32 = socket_receive(workspace.agent_data.socket, workspace.agent_data.response_buffer.data + carry, workspace.agent_data.response_buffer.length - carry);
-            length = length_s32;
+            if length_s32 <= 0 {
+                received = false;
+                length = 0;
+            }
+            else {
+                length = length_s32;
+            }
         }
 
-        if !received {
-            // Reconnect and resend if the socket was closed
-            if !response_parsed {
+        if !received || length == 0 {
+            // Reconnect and resend once if the socket was closed before receiving a response
+            if !response_parsed && !retried {
+                retried = true;
                 if !send_agent_request(workspace, use_ssl, domain, port, request_text, true) {
                     reset_response_state(&response_state);
                     return;
                 }
+                workspace.agent_data.status = AgentStatus.Pending;
+                trigger_window_update();
                 carry = 0;
                 continue;
             }
@@ -166,6 +232,11 @@ send_agent_message(int thread, JobData data) {
             if valid {
                 response_parsed = true;
                 carry = 0;
+                server_closing = http_response.connection == HTTPConnection.Close;
+                if http_response.status_code != HTTPStatusCode.Ok {
+                    log("Agent HTTP error: %\n", http_response.status_code);
+                }
+
                 if http_response.transfer_encoding == "chunked" {
                     receiving_chunks = true;
                     response = { length = response.length - index; data = response.data + index; }
@@ -186,11 +257,11 @@ send_agent_message(int thread, JobData data) {
                 if workspace.agent_data.status == AgentStatus.Cancelled break;
 
                 valid, index, chunk_size := http_get_chunk_size(response, i);
-                if !valid || chunk_size >= response.length || index + chunk_size >= response.length {
+                if !valid || chunk_size > response.length || index + chunk_size + 2 > response.length {
                     carry = response.length - i;
                     memory_copy(workspace.agent_data.response_buffer.data, response.data + i, carry);
 
-                    needed := index - i + chunk_size;
+                    needed := index - i + chunk_size + 2;
                     if workspace.agent_data.response_buffer.length < needed {
                         desired_buffer_size = (needed / 1000 + 1) * 1000;
                     }
@@ -213,6 +284,11 @@ send_agent_message(int thread, JobData data) {
         }
 
         if (receiving_chunks && has_end_chunk) || (!receiving_chunks && response_parsed) {
+            if server_closing {
+                close_and_clear_socket(workspace, use_ssl);
+                server_closing = false;
+            }
+
             if response_state.function_calls.length {
                 request_text = handle_function_calls(workspace, model, domain, response_state.response_id, response_state.function_calls);
                 reset_response_state(&response_state);
@@ -221,8 +297,11 @@ send_agent_message(int thread, JobData data) {
                     return;
                 }
 
+                workspace.agent_data.status = AgentStatus.Pending;
+                trigger_window_update();
                 receiving_chunks = false;
                 response_parsed = false;
+                retried = false;
                 carry = 0;
             }
             else {
@@ -1049,7 +1128,9 @@ parse_openai_stream_chunk(Workspace* workspace, string chunk, AgentResponseState
 bool send_agent_request(Workspace* workspace, bool use_ssl, string domain, string port, string request_text, bool close = false) {
     workspace.agent_data.status = AgentStatus.Ready;
 
-    if close || !socket_is_connected(workspace.agent_data.socket) {
+    reconnected := false;
+    if close || (use_ssl && workspace.agent_data.ssl == null) || !socket_is_connected(workspace.agent_data.socket) {
+        reconnected = true;
         success, socket := connect_to_socket_with_retry(domain, port);
         if !success {
             close_and_clear_socket(workspace, use_ssl);
@@ -1089,6 +1170,10 @@ bool send_agent_request(Workspace* workspace, bool use_ssl, string domain, strin
     }
 
     if !sent {
+        if !reconnected {
+            return send_agent_request(workspace, use_ssl, domain, port, request_text, true);
+        }
+
         close_and_clear_socket(workspace, use_ssl);
         workspace.agent_data.status = AgentStatus.Disconnected;
     }
@@ -1754,10 +1839,10 @@ load_models_job(int thread, JobData data) {
             else {
                 length_s32: s32;
                 received, length_s32 = socket_receive(socket, workspace.agent_data.response_buffer.data + carry, workspace.agent_data.response_buffer.length - carry);
-                if !received || length_s32 < 0 break;
+                if !received || length_s32 <= 0 break;
                 length = length_s32;
             }
-            if !received break;
+            if !received || length == 0 break;
 
             response_text: string = { length = length + carry; data = workspace.agent_data.response_buffer.data; }
 

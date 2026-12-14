@@ -34,6 +34,9 @@ handle_key_event(PressState state, KeyCode code, ModCode mod, string char) {
                     return;
                 }
                 case KeyCode.Enter; {
+                    if (mod & ModCode.Control) == ModCode.Control && send_agent_buffer_message() {
+                        return;
+                    }
                     add_new_line(false, true);
                     return;
                 }
@@ -64,6 +67,10 @@ handle_key_event(PressState state, KeyCode code, ModCode mod, string char) {
         if handle_debugger_press(state, code, mod, char) return;
 
         if handle_terminal_press(state, code, mod, char) return;
+
+        if code == KeyCode.Enter && (mod & ModCode.Control) == ModCode.Control {
+            if send_agent_buffer_message() return;
+        }
 
         if handle_key_command(state, code, mod, char) {
             handle_post_movement_command();

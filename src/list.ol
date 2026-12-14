@@ -51,12 +51,16 @@ bool draw_list() {
 }
 
 bool handle_list_press(PressState state, KeyCode code, ModCode mod, string char) {
-    if !list.displaying || !list.browsing return false;
+    if !list.displaying return false;
+
+    if code == KeyCode.Enter {
+        select_list_entry();
+    }
+    else if !list.browsing {
+        return false;
+    }
 
     switch code {
-        case KeyCode.Enter; {
-            select_list_entry();
-        }
         case KeyCode.Tab; {
             if list.action != null && selected_entry.key >= 0 {
                 list.action(selected_entry.key);
@@ -75,7 +79,7 @@ bool handle_list_press(PressState state, KeyCode code, ModCode mod, string char)
 }
 
 bool exit_list_mode() {
-    if !list.displaying || !list.browsing return false;
+    if !list.displaying return false;
 
     list = {
         displaying = false;
