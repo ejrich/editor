@@ -54,6 +54,7 @@ struct AgentData {
     previous_response_id: string;
     context: u32;
     cancel: bool;
+    request_mutex: Semaphore;
 }
 
 enum AgentStatus {
@@ -69,13 +70,15 @@ enum AgentStatus {
     Done;
 }
 
-// TODO Prevent multiple requests at the same time
 send_agent_message(int thread, JobData data) {
     defer trigger_window_update();
 
     message := data.multiple.value1;
     workspace := cast(Workspace*, data.multiple.value2);
     defer free_allocation(message.data);
+
+    semaphore_wait(&workspace.agent_data.request_mutex);
+    defer semaphore_release(&workspace.agent_data.request_mutex);
 
     workspace.agent_data.buffer.read_only = true;
     defer {
@@ -1687,10 +1690,13 @@ load_models_job(int thread, JobData data) {
         models.length = 0;
     }
 
+    workspace := get_workspace();
+    semaphore_wait(&workspace.agent_data.request_mutex);
+    defer semaphore_release(&workspace.agent_data.request_mutex);
+
     each setting, i in agent_settings {
         use_ssl, domain, port := parse_url(setting.url);
 
-        workspace := get_workspace();
         request_text := build_models_request(workspace, setting, domain);
         if string_is_empty(request_text) continue;
 
