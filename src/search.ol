@@ -5,8 +5,14 @@ init_search() {
 
 open_files_list() {
     file_entries.length = 0;
-    change_file_filter(empty_string);
+    filtered_file_entries.length = 0;
+    if !string_is_empty(current_file_filter) {
+        free_allocation(current_file_filter.data);
+        current_file_filter = empty_string;
+    }
 
+    files_loaded_pending = false;
+    loading_files = true;
     queue_work(&low_priority_queue, load_files);
 
     start_list_mode("Find Files", get_files, get_total_files, get_file, change_file_filter, draw_file_entry, open_file_to_buffer, cleanup = cleanup_files, loading = &loading_files);
@@ -424,7 +430,6 @@ string get_full_path(string file, Directory* directory) #inline {
 
 // File finder functions
 load_files(int thread, JobData data) {
-    loading_files = true;
     defer {
         loading_files = false;
         cancel_loading_files = false;
@@ -438,18 +443,7 @@ load_files(int thread, JobData data) {
 
     if cancel_loading_files return;
 
-    if filtered_file_entries_allocated < file_entries_allocated {
-        filtered_file_entries_allocated = file_entries_allocated;
-
-        free_allocation(filtered_file_entries.data);
-        filtered_file_entries.data = allocate(size_of(ListEntry) * filtered_file_entries_allocated);
-    }
-
-    if cancel_loading_files return;
-
-    loading_files = false;
-
-    change_file_filter(empty_string);
+    files_loaded_pending = true;
 }
 
 load_directory(Workspace* workspace, string path, string display_path, Directory* parent_directory, Array<Directory*>* sub_directories) {
@@ -522,6 +516,11 @@ bool ignore_directory(string target, Workspace* workspace) {
 }
 
 Array<ListEntry> get_files() {
+    if files_loaded_pending && !loading_files {
+        files_loaded_pending = false;
+        apply_file_filter(current_file_filter);
+    }
+
     return filtered_file_entries;
 }
 
@@ -530,32 +529,26 @@ int get_total_files() {
 }
 
 get_file(int thread, JobData data) {
-    entry := cast(SelectedEntry*, data.pointer);
-    key := entry.key;
-    file_entry := file_entries[key];
+    request := cast(SelectedEntryRequest*, data.pointer);
+    defer free_allocation(request);
 
-    defer trigger_window_update();
+    key := request.key;
+    if key < 0 || key >= file_entries.length return;
+    file_entry := file_entries[key];
 
     file := get_full_path(file_entry.name, file_entry.directory);
 
     workspace := get_workspace();
     each buffer in workspace.buffers {
         if buffer.relative_path == file {
-            entry.can_free_buffer = false;
-            entry.buffer = &buffer;
+            set_pending_selected_entry(request.request_id, &buffer, false);
             return;
         }
     }
 
     file_buffer := read_file_into_buffer(file);
-
     if file_buffer {
-        if key == entry.key {
-            entry.buffer = file_buffer;
-        }
-        else {
-            free_buffer(file_buffer);
-        }
+        set_pending_selected_entry(request.request_id, file_buffer, true);
     }
 }
 
@@ -591,9 +584,28 @@ Buffer* read_file_into_buffer(string file_path) {
 }
 
 change_file_filter(string filter) {
-    filtered_file_entries.length = 0;
+    if !string_is_empty(current_file_filter) {
+        free_allocation(current_file_filter.data);
+    }
+    current_file_filter = copy_string(filter);
 
-    if loading_files return;
+    if loading_files {
+        filtered_file_entries.length = 0;
+        return;
+    }
+
+    apply_file_filter(current_file_filter);
+}
+
+apply_file_filter(string filter) {
+    if filtered_file_entries_allocated < file_entries_allocated {
+        filtered_file_entries_allocated = file_entries_allocated;
+
+        free_allocation(filtered_file_entries.data);
+        filtered_file_entries.data = allocate(size_of(ListEntry) * filtered_file_entries_allocated);
+    }
+
+    filtered_file_entries.length = 0;
 
     if string_is_empty(filter) {
         filtered_file_entries.length = file_entries.length;
@@ -662,8 +674,10 @@ open_file_to_buffer(int key) {
     open_file_buffer(file, true);
 }
 
-loading_files := false;
-cancel_loading_files := false;
+loading_files: bool;
+cancel_loading_files: bool;
+files_loaded_pending: bool;
+current_file_filter: string;
 
 file_entries: Array<ListEntry>;
 filtered_file_entries: Array<ListEntry>;
@@ -682,11 +696,17 @@ int get_total_search_results() {
 }
 
 get_file_at_line(int thread, JobData data) {
-    entry := cast(SelectedEntry*, data.pointer);
-    key := entry.key;
-    search_result := search_results[key];
+    request := cast(SelectedEntryRequest*, data.pointer);
+    defer free_allocation(request);
 
-    defer trigger_window_update();
+    key := request.key;
+    semaphore_wait(&search_result_mutex);
+    if key < 0 || key >= search_results.length {
+        semaphore_release(&search_result_mutex);
+        return;
+    }
+    search_result := search_results[key];
+    semaphore_release(&search_result_mutex);
 
     file := get_full_path(search_result.name, search_result.directory);
     line := search_result.value1 - 1;
@@ -695,27 +715,14 @@ get_file_at_line(int thread, JobData data) {
     workspace := get_workspace();
     each buffer in workspace.buffers {
         if buffer.relative_path == file {
-            if key == entry.key {
-                entry.buffer = &buffer;
-                entry.can_free_buffer = false;
-                entry.start_line = clamp(line - start_line_adjust, 0, buffer.line_count);
-                entry.selected_line = line;
-            }
+            set_pending_selected_entry(request.request_id, &buffer, false, clamp(line - start_line_adjust, 0, buffer.line_count), line);
             return;
         }
     }
 
     file_buffer := read_file_into_buffer(file);
-
     if file_buffer {
-        if key == entry.key {
-            entry.buffer = file_buffer;
-            entry.start_line = clamp(line - start_line_adjust, 0, file_buffer.line_count);
-            entry.selected_line = line;
-        }
-        else {
-            free_buffer(file_buffer);
-        }
+        set_pending_selected_entry(request.request_id, file_buffer, true, clamp(line - start_line_adjust, 0, file_buffer.line_count), line);
     }
 }
 
