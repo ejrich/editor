@@ -80,14 +80,15 @@ send_agent_message(int thread, JobData data) {
     semaphore_wait(&workspace.agent_data.request_mutex);
     defer semaphore_release(&workspace.agent_data.request_mutex);
 
+    model_index := workspace.agent_data.model;
+    if model_index < 0 || model_index >= models.length || !models_loaded return;
+
     workspace.agent_data.buffer.read_only = true;
+    clear_buffer_changes(&workspace.agent_data.buffer);
     defer {
         workspace.agent_data.buffer.read_only = false;
         workspace.agent_data.buffer.write_start_line = workspace.agent_data.buffer.line_count - 1;
     }
-
-    model_index := workspace.agent_data.model;
-    if model_index < 0 || model_index >= models.length || !models_loaded return;
 
     workspace.agent_data.status = AgentStatus.Ready;
 

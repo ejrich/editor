@@ -315,7 +315,7 @@ string record_change_line(BufferLine* line) {
 
 apply_changes(bool forward, u32 changes) {
     buffer_window, buffer := get_current_window_and_buffer();
-    if buffer_window == null || buffer == null {
+    if buffer_window == null || buffer == null || buffer.read_only || buffer.hex_view {
         return;
     }
 
@@ -418,6 +418,28 @@ BufferLine* overwrite_lines(BufferWindow* buffer_window, Buffer* buffer, BufferL
     }
 
     return line;
+}
+
+clear_buffer_changes(Buffer* buffer) {
+    if buffer == null return;
+
+    last := buffer.last_change;
+    buffer.last_change = null;
+    while last {
+        new_last := last.previous;
+        free_change(last);
+        last = new_last;
+    }
+
+    next := buffer.next_change;
+    buffer.next_change = null;
+    while next {
+        new_next := next.next;
+        free_change(next);
+        next = new_next;
+    }
+
+    buffer.has_changes = false;
 }
 
 free_change(Change* change) {

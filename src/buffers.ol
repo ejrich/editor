@@ -1194,6 +1194,7 @@ paste_by_cursor(bool before, u32 paste_count) {
     }
 
     buffer_window.line = clamp(buffer_window.line, 0, buffer.line_count - 1);
+    if buffer_window.line < buffer.write_start_line return;
     paste_clipboard(buffer_window, buffer, before, false, paste_count, false);
 }
 
@@ -1206,12 +1207,14 @@ paste_over_selected(u32 paste_count) {
     switch edit_mode {
         case EditMode.VisualLine; {
             start_line, end_line := get_visual_start_and_end_lines(buffer_window);
+            if start_line < buffer.write_start_line return;
             begin_change(buffer, start_line, end_line, buffer_window.cursor, buffer_window.line);
             delete_lines(buffer_window, buffer, start_line, end_line, false, false, false);
             paste_clipboard(buffer_window, buffer, true, true, paste_count, true);
         }
         case EditMode.Visual; {
             start_line, end_line := get_visual_start_and_end_lines(buffer_window);
+            if start_line < buffer.write_start_line return;
             if clipboard.mode == ClipboardMode.Block {
                 end_line += clipboard.value_lines - 1;
             }
@@ -1228,6 +1231,7 @@ paste_over_selected(u32 paste_count) {
         case EditMode.VisualBlock; {
             if clipboard.mode == ClipboardMode.Normal && clipboard.value_lines == 1 {
                 start_line, end_line := get_visual_start_and_end_lines(buffer_window);
+                if start_line < buffer.write_start_line return;
                 start_cursor, end_cursor := get_visual_start_and_end_cursors(buffer_window);
 
                 begin_change(buffer, start_line, end_line, buffer_window.cursor, buffer_window.line);
@@ -1418,11 +1422,16 @@ start_insert_mode(bool allow_eol, s32 change = 0) {
         return;
     }
 
+    buffer_window.line = clamp(buffer_window.line, 0, buffer.line_count - 1);
+    if buffer_window.line < buffer.write_start_line {
+        edit_mode = EditMode.Normal;
+        return;
+    }
+
     reset_key_command();
     reset_post_movement_command();
     edit_mode = EditMode.Insert;
 
-    buffer_window.line = clamp(buffer_window.line, 0, buffer.line_count - 1);
     line := get_buffer_line(buffer, buffer_window.line);
 
     if line.length == 0 {
@@ -1652,7 +1661,7 @@ interpret_escape_code(EscapeCodeParseState* state) {
 
 add_text_to_line(string text) {
     buffer_window, buffer := get_current_window_and_buffer();
-    if buffer_window == null || buffer == null || buffer.read_only || buffer.hex_view {
+    if buffer_window == null || buffer == null || buffer.read_only || buffer.hex_view || buffer_window.line < buffer.write_start_line {
         return;
     }
 
@@ -1811,13 +1820,14 @@ init_block_insert_mode() {
     }
 
     block_insert_data.start_line, block_insert_data.end_line = get_visual_start_and_end_lines(buffer_window);
+    if block_insert_data.start_line < buffer.write_start_line return;
 
     begin_block_insert_mode_change(buffer, block_insert_data.start_line, block_insert_data.end_line, buffer_window.cursor, buffer_window.line);
 }
 
 start_block_insert_mode() {
     buffer_window, buffer := get_current_window_and_buffer();
-    if buffer_window == null || buffer == null || buffer.read_only || buffer.hex_view {
+    if buffer_window == null || buffer == null || buffer.read_only || buffer.hex_view || block_insert_data.start_line < buffer.write_start_line {
         return;
     }
 
@@ -1834,7 +1844,7 @@ start_block_insert_mode() {
 
 add_text_to_block(string text) {
     buffer_window, buffer := get_current_window_and_buffer();
-    if buffer_window == null || buffer == null || buffer.read_only || buffer.hex_view {
+    if buffer_window == null || buffer == null || buffer.read_only || buffer.hex_view || block_insert_data.start_line < buffer.write_start_line {
         return;
     }
 
@@ -1856,7 +1866,7 @@ add_text_to_block(string text) {
 
 delete_from_cursor_block(bool back) {
     buffer_window, buffer := get_current_window_and_buffer();
-    if buffer_window == null || buffer == null || buffer.read_only || buffer.hex_view {
+    if buffer_window == null || buffer == null || buffer.read_only || buffer.hex_view || block_insert_data.start_line < buffer.write_start_line {
         return;
     }
 
@@ -1869,7 +1879,7 @@ delete_from_cursor_block(bool back) {
             if buffer_window.cursor == 0 {
                 edit_mode = EditMode.Insert;
 
-                if line.previous {
+                if line.previous != null && buffer_window.line > buffer.write_start_line {
                     update_insert_mode_change(buffer, buffer_window.line - 1);
                     buffer_window.cursor = line.previous.length;
                     merge_lines(buffer, line.previous, line, line.previous.length, 0, false);
@@ -1925,6 +1935,13 @@ delete_lines(bool delete_all, bool record = false, bool inserting = false) {
         }
     }
 
+    if start_line < buffer.write_start_line return;
+
+    keep_write_start_line := delete_all && start_line == buffer.write_start_line && end_line >= buffer.line_count - 1;
+    if keep_write_start_line {
+        delete_all = false;
+    }
+
     if inserting {
         begin_insert_mode_change(buffer, start_line, end_line, buffer_window.cursor, buffer_window.line);
     }
@@ -1933,10 +1950,15 @@ delete_lines(bool delete_all, bool record = false, bool inserting = false) {
         begin_change(buffer, start_line, end_line, buffer_window.cursor, buffer_window.line);
     }
 
-    delete_lines(buffer_window, buffer, start_line, end_line, delete_all);
+    delete_lines(buffer_window, buffer, start_line, end_line, delete_all, indent = !keep_write_start_line);
 
     if record {
-        record_change(buffer, -1, 0, buffer_window.cursor, buffer_window.line);
+        if keep_write_start_line {
+            record_change(buffer, start_line, start_line, buffer_window.cursor, buffer_window.line);
+        }
+        else {
+            record_change(buffer, -1, 0, buffer_window.cursor, buffer_window.line);
+        }
     }
 }
 
@@ -1956,6 +1978,13 @@ delete_lines(u32 line_1, u32 line_2, bool delete_all, bool record = false, bool 
         end_line = line_2;
     }
 
+    if start_line < buffer.write_start_line return;
+
+    keep_write_start_line := delete_all && start_line == buffer.write_start_line && end_line >= buffer.line_count - 1;
+    if keep_write_start_line {
+        delete_all = false;
+    }
+
     if inserting {
         begin_insert_mode_change(buffer, start_line, end_line, buffer_window.cursor, buffer_window.line);
     }
@@ -1964,10 +1993,15 @@ delete_lines(u32 line_1, u32 line_2, bool delete_all, bool record = false, bool 
         begin_change(buffer, start_line, end_line, buffer_window.cursor, buffer_window.line);
     }
 
-    delete_lines(buffer_window, buffer, start_line, end_line, delete_all);
+    delete_lines(buffer_window, buffer, start_line, end_line, delete_all, indent = !keep_write_start_line);
 
     if record {
-        record_change(buffer, -1, 0, buffer_window.cursor, buffer_window.line);
+        if keep_write_start_line {
+            record_change(buffer, start_line, start_line, buffer_window.cursor, buffer_window.line);
+        }
+        else {
+            record_change(buffer, -1, 0, buffer_window.cursor, buffer_window.line);
+        }
     }
 }
 
@@ -2028,6 +2062,7 @@ delete_selected(bool copy = true, bool record = false, bool inserting = false) {
 
     switch edit_mode {
         case EditMode.Normal; {
+            if buffer_window.line < buffer.write_start_line return;
             copy_string: string;
             line := get_buffer_line(buffer, buffer_window.line);
 
@@ -2067,6 +2102,7 @@ delete_selected(bool copy = true, bool record = false, bool inserting = false) {
         }
         case EditMode.VisualBlock; {
             start_line, end_line := get_visual_start_and_end_lines(buffer_window);
+            if start_line < buffer.write_start_line return;
             start_cursor, end_cursor := get_visual_start_and_end_cursors(buffer_window);
 
             if record {
@@ -2102,6 +2138,8 @@ delete_selected(u32 line_1, u32 cursor_1, u32 line_2, u32 cursor_2, bool delete_
 }
 
 delete_selected(BufferWindow* buffer_window, Buffer* buffer, u32 line_1, u32 cursor_1, u32 line_2, u32 cursor_2, bool delete_end_cursor, bool copy, bool record, bool inserting) {
+    if line_1 < buffer.write_start_line || line_2 < buffer.write_start_line return;
+
     if copy {
         copy_selected(buffer_window, buffer, line_1, cursor_1, line_2, cursor_2, delete_end_cursor);
     }
@@ -2186,6 +2224,7 @@ clear_remaining_line(bool record = false, bool inserting = false) {
     }
 
     buffer_window.line = clamp(buffer_window.line, 0, buffer.line_count - 1);
+    if buffer_window.line < buffer.write_start_line return;
     line := get_buffer_line(buffer, buffer_window.line);
 
     delete_selected(buffer_window, buffer, buffer_window.line, buffer_window.cursor, buffer_window.line, line.length - 1, true, true, true, inserting);
@@ -2193,7 +2232,7 @@ clear_remaining_line(bool record = false, bool inserting = false) {
 
 delete_from_cursor(bool back) {
     buffer_window, buffer := get_current_window_and_buffer();
-    if buffer_window == null || buffer == null || buffer.read_only || buffer.hex_view {
+    if buffer_window == null || buffer == null || buffer.read_only || buffer.hex_view || buffer_window.line < buffer.write_start_line {
         return;
     }
 
@@ -2202,7 +2241,7 @@ delete_from_cursor(bool back) {
     if back {
         cursor := clamp(buffer_window.cursor, 0, line.length);
         if cursor == 0 {
-            if line.previous {
+            if line.previous != null && buffer_window.line > buffer.write_start_line {
                 update_insert_mode_change(buffer, buffer_window.line - 1);
                 buffer_window.cursor = line.previous.length;
                 merge_lines(buffer, line.previous, line, line.previous.length, 0, false);
@@ -2243,6 +2282,7 @@ delete_cursor(bool back, u32 cursor_changes) {
     }
 
     buffer_window.line = clamp(buffer_window.line, 0, buffer.line_count - 1);
+    if buffer_window.line < buffer.write_start_line return;
     line := get_buffer_line(buffer, buffer_window.line);
     begin_line_change(line, buffer_window.line, buffer_window.cursor);
 
@@ -2358,6 +2398,7 @@ join_lines(u32 lines) {
     switch edit_mode {
         case EditMode.Normal; {
             start_line = buffer_window.line;
+            if start_line < buffer.write_start_line return;
             if lines + start_line > buffer.line_count {
                 lines = buffer.line_count - start_line;
             }
@@ -2366,6 +2407,7 @@ join_lines(u32 lines) {
         case EditMode.VisualLine;
         case EditMode.VisualBlock; {
             start, end := get_visual_start_and_end_lines(buffer_window);
+            if start < buffer.write_start_line return;
             start_line = start;
             lines = end - start + 1;
             edit_mode = EditMode.Normal;
@@ -2390,6 +2432,9 @@ add_new_line(bool above, bool split = false, bool opening = false) {
         return;
     }
 
+    buffer_window.line = clamp(buffer_window.line, 0, buffer.line_count - 1);
+    if buffer_window.line < buffer.write_start_line return;
+
     if edit_mode == EditMode.Insert {
         if !above
             update_insert_mode_change(buffer, buffer_window.line + 1);
@@ -2399,7 +2444,6 @@ add_new_line(bool above, bool split = false, bool opening = false) {
         edit_mode = EditMode.Insert;
     }
 
-    buffer_window.line = clamp(buffer_window.line, 0, buffer.line_count - 1);
     line := get_buffer_line(buffer, buffer_window.line);
 
     if opening {
@@ -2543,6 +2587,8 @@ change_indentation(bool indent, u32 indentations) {
         }
     }
 
+    if start_line < buffer.write_start_line return;
+
     begin_change(buffer, start_line, end_line, buffer_window.cursor, buffer_window.line);
 
     line := get_buffer_line(buffer, start_line);
@@ -2591,6 +2637,8 @@ replace_characters(u8 char) {
     if edit_mode != EditMode.Normal {
         record_start_line, record_end_line = get_visual_start_and_end_lines(buffer_window);
     }
+
+    if record_start_line < buffer.write_start_line return;
 
     begin_change(buffer, record_start_line, record_end_line, buffer_window.cursor, buffer_window.line);
 
@@ -3760,11 +3808,15 @@ bool begin_replace_value_in_buffer(string value, string new_value) {
             find_and_replace_data.block = true;
         }
         default; {
-            find_and_replace_data.start_line = 0;
+            find_and_replace_data.start_line = find_and_replace_data.buffer.write_start_line;
             find_and_replace_data.start_cursor = 0;
             find_and_replace_data.end_line = find_and_replace_data.buffer.line_count - 1;
             find_and_replace_data.end_cursor = 0xFFFFFFF;
         }
+    }
+
+    if find_and_replace_data.start_line < find_and_replace_data.buffer.write_start_line {
+        return false;
     }
 
     find_and_replace_data.line_number = find_and_replace_data.start_line;
@@ -3975,6 +4027,8 @@ change_selected_line_commenting() {
         }
     }
 
+    if start_line < buffer.write_start_line return;
+
     begin_change(buffer, start_line, end_line, buffer_window.cursor, buffer_window.line);
 
     starting_line := get_buffer_line(buffer, start_line);
@@ -4115,6 +4169,8 @@ toggle_casing(bool upper) {
         }
     }
 
+    if start_line < buffer.write_start_line return;
+
     line_number := start_line;
     cursor := start_cursor;
     line := get_buffer_line(buffer, line_number);
@@ -4172,22 +4228,7 @@ free_buffer(Buffer* buffer, bool free_pointer = true, bool free_path = false) {
     if buffer == null return;
 
     free_lines(buffer.lines);
-
-    last := buffer.last_change;
-    buffer.last_change = null;
-    while last {
-        new_last := last.previous;
-        free_change(last);
-        last = new_last;
-    }
-
-    next := buffer.next_change;
-    buffer.next_change = null;
-    while next {
-        new_next := next.next;
-        free_change(next);
-        next = new_next;
-    }
+    clear_buffer_changes(buffer);
 
     if free_path && buffer.path_allocated {
         buffer.relative_path.length = 0;
