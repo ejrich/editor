@@ -387,7 +387,7 @@ BufferWindow* open_file_buffer(string path, bool allocate_path, bool reload = fa
 }
 
 Buffer* open_workspace_file_buffer(Workspace* workspace, string path, string relative_path) {
-    buffer_index := get_or_open_file_buffer(workspace, path, relative_path, true, true);
+    buffer_index := get_or_open_file_buffer(workspace, path, relative_path, true, false);
     if buffer_index < 0 return null;
 
     return &workspace.buffers[buffer_index];
@@ -397,7 +397,7 @@ int get_or_open_file_buffer(Workspace* workspace, string path, string relative_p
     buffer_index := -1;
 
     each buffer, i in workspace.buffers {
-        if buffer.relative_path == path {
+        if buffer.relative_path == relative_path {
             buffer_index = i;
             break;
         }

@@ -295,7 +295,7 @@ search_file_for_text(Workspace* workspace, Array<SearchResult>* results, string 
                         result: SearchResult = {
                             file = copy_string(relative_path);
                             line = line_number;
-                            column = column;
+                            column = i + 1;
                         }
 
                         array_insert(results, result, allocate, reallocate);
@@ -306,7 +306,6 @@ search_file_for_text(Workspace* workspace, Array<SearchResult>* results, string 
 
             line = line.next;
             line_number++;
-            column = 1;
         }
 
         return;
@@ -314,10 +313,10 @@ search_file_for_text(Workspace* workspace, Array<SearchResult>* results, string 
 
     // Otherwise read the file and search
     success, file_handle := open_file(path);
-    if !success || is_file_binary(file_handle) {
-        close_file(file_handle);
-        return;
-    }
+    if !success return;
+    defer close_file(file_handle);
+
+    if is_file_binary(file_handle) return;
 
     found, file := read_file(file_handle, allocate);
     if !found return;

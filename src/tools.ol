@@ -95,12 +95,16 @@ string, bool read_file_lines(Workspace* workspace, ReadFileLineArguments args, R
     add_to_agent_buffer(workspace, update_message);
     free_allocation(update_message.data);
 
+    start_line := clamp(args.start, 1, buffer.line_count);
+    end_line := clamp(args.end, 1, buffer.line_count);
+    if end_line < start_line end_line = start_line;
+
     output = {
         success = true;
         file = args.file;
-        start_line = clamp(args.start, 1, buffer.line_count);
-        end_line = clamp(args.end, 1, buffer.line_count);
-        text = read_buffer_lines(buffer, args.start, args.end);
+        start_line = start_line;
+        end_line = end_line;
+        text = read_buffer_lines(buffer, start_line, end_line);
     }
 
     output_json := serialize_json(output);
@@ -136,8 +140,15 @@ string, bool create_file(Workspace* workspace, CreateFileArguments args, CreateF
     free_allocation(update_message.data);
 
     add_text_to_end_of_buffer(buffer, args.text, false);
-    save_buffer(workspace, buffer);
-    return "{\"success\":true}", false;
+    success, lines, bytes, saved_file := save_buffer(workspace, buffer);
+    if !success return "{\"success\":false,\"error\":\"Unable to save file\"}", false;
+
+    output = {
+        file_path = args.file_path;
+        success = true;
+    }
+    output_json := serialize_json(output);
+    return output_json, true;
 }
 
 struct WriteFileArguments {
@@ -159,7 +170,7 @@ struct WriteFileCommand {
 }
 
 enum WriteFileCommandType {
-    Insert;
+    Insert = 1;
     Delete;
     Overwrite;
 }
@@ -186,38 +197,69 @@ string, bool write_file(Workspace* workspace, WriteFileArguments args, WriteFile
     }
 
     each command in args.write_commands {
-        start_line := clamp(command.start_line - 1, 0, buffer.line_count);
-        end_line := clamp(command.end_line - 1, 0, buffer.line_count);
-        line_range := clamp(command.end_line - command.start_line, 0, buffer.line_count);
+        start_line: u32;
+        if command.start_line > 0 {
+            start_line = clamp(command.start_line - 1, 0, buffer.line_count - 1);
+        }
+
+        end_line: u32;
+        if command.end_line > 0 {
+            end_line = clamp(command.end_line - 1, 0, buffer.line_count - 1);
+        }
+        if end_line < start_line {
+            end_line = start_line;
+        }
+
+        line_range := end_line - start_line;
 
         switch command.type {
             case WriteFileCommandType.Insert; {
-                begin_change(buffer, -1, 0, 0, start_line);
+                if command.start_line > buffer.line_count {
+                    insert_line := buffer.line_count;
+                    begin_change(buffer, -1, 0, 0, buffer.line_count - 1);
 
-                line := get_buffer_line(buffer, start_line);
-                line = add_new_line(null, buffer, line, true, false);
-                lines_written := add_text_lines_to_buffer(buffer, line, command.text);
+                    line := get_buffer_line(buffer, buffer.line_count - 1);
+                    line = add_new_line(null, buffer, line, false, false);
+                    lines_written := add_text_lines_to_buffer(buffer, line, command.text);
 
-                record_change(buffer, start_line, command.start_line + lines_written, 0, command.start_line + lines_written);
-                output.lines_written += lines_written + 1;
+                    record_change(buffer, insert_line, insert_line + lines_written, 0, insert_line + lines_written);
+                    output.lines_written += lines_written + 1;
+                }
+                else {
+                    begin_change(buffer, -1, 0, 0, start_line);
+
+                    line := get_buffer_line(buffer, start_line);
+                    line = add_new_line(null, buffer, line, true, false);
+                    lines_written := add_text_lines_to_buffer(buffer, line, command.text);
+
+                    record_change(buffer, start_line, start_line + lines_written, 0, start_line + lines_written);
+                    output.lines_written += lines_written + 1;
+                }
             }
             case WriteFileCommandType.Delete; {
                 begin_change(buffer, start_line, end_line, 0, start_line);
 
                 line := get_buffer_line(buffer, start_line);
-                delete_lines_in_range(buffer, line, line_range, true);
-
-                record_change(buffer, -1, 0, 0, command.start_line - 1);
+                if start_line == 0 && end_line >= buffer.line_count - 1 {
+                    delete_from_line(line, 0, line.length - 1);
+                    delete_lines_in_range(buffer, line, line_range, false);
+                    record_change(buffer, 0, 0, 0, 0);
+                }
+                else {
+                    delete_lines_in_range(buffer, line, line_range, true);
+                    record_change(buffer, -1, 0, 0, clamp(start_line, 0, buffer.line_count - 1));
+                }
                 output.lines_deleted += line_range + 1;
             }
             case WriteFileCommandType.Overwrite; {
                 begin_change(buffer, start_line, end_line, 0, start_line);
 
-                line := get_buffer_line(buffer, command.start_line);
+                line := get_buffer_line(buffer, start_line);
+                delete_from_line(line, 0, line.length - 1);
                 delete_lines_in_range(buffer, line, line_range, false);
                 lines_written := add_text_lines_to_buffer(buffer, line, command.text);
 
-                record_change(buffer, start_line, command.start_line + lines_written, 0, command.start_line + lines_written);
+                record_change(buffer, start_line, start_line + lines_written, 0, start_line + lines_written);
                 output.lines_deleted += line_range + 1;
                 output.lines_written += lines_written + 1;
             }
@@ -229,9 +271,13 @@ string, bool write_file(Workspace* workspace, WriteFileArguments args, WriteFile
     free_allocation(update_message.data);
 
     calculate_line_digits(buffer);
-    save_buffer(workspace, buffer);
+    saved, lines, bytes, saved_file := save_buffer(workspace, buffer);
 
     free_allocation(args.write_commands.data);
+
+    if !saved {
+        return "{\"success\":false,\"error\":\"Unable to save file\"}", false;
+    }
 
     output.success = true;
     output_json := serialize_json(output);
@@ -264,14 +310,22 @@ string, bool rename_file(Workspace* workspace, RenameFileArguments args, RenameF
     buffer_exists := false;
     each buffer in workspace.buffers {
         if buffer.relative_path == args.file {
-            allocate_strings(&args.file);
+            new_relative_path := args.new_path;
+            allocate_strings(&new_relative_path);
             old_path := buffer.relative_path;
-            buffer.relative_path = args.file;
-            free_allocation(old_path.data);
+            old_path_allocated := buffer.path_allocated;
+            buffer.relative_path = new_relative_path;
+            buffer.path_allocated = true;
 
             success, lines, bytes, file := save_buffer(workspace, &buffer);
             if !success {
+                buffer.relative_path = old_path;
+                buffer.path_allocated = old_path_allocated;
+                free_allocation(new_relative_path.data);
                 return "{\"success\":false,\"error\":\"Unable to save new file\"}", false;
+            }
+            if old_path_allocated {
+                free_allocation(old_path.data);
             }
             if !delete_file(path) {
                 return "{\"success\":false,\"error\":\"Unable to delete old file\"}", false;
@@ -282,8 +336,11 @@ string, bool rename_file(Workspace* workspace, RenameFileArguments args, RenameF
         }
     }
 
-    if !buffer_exists && !rename_file(path, new_path) {
-        return "{\"success\":false,\"error\":\"Unable to rename file\"}", false;
+    if !buffer_exists {
+        create_directories_recursively(new_path);
+        if !rename_file(path, new_path) {
+            return "{\"success\":false,\"error\":\"Unable to rename file\"}", false;
+        }
     }
 
     update_message := temp_string("Renamed '", args.file, "' to '", args.new_path, "'\n");
@@ -291,7 +348,7 @@ string, bool rename_file(Workspace* workspace, RenameFileArguments args, RenameF
 
     output = {
         success = true;
-        new_path = args.file;
+        new_path = args.new_path;
     }
 
     output_json := serialize_json(output);
@@ -420,6 +477,7 @@ string, bool status_check(Workspace* workspace, StatusCheckArguments args, Statu
 string read_buffer_lines(Buffer* buffer, int start, int end) {
     start = clamp(start, 1, buffer.line_count);
     end = clamp(end, 1, buffer.line_count);
+    if end < start end = start;
 
     start_line := buffer.lines;
     line_number := 1;
