@@ -51,10 +51,57 @@ struct AgentData {
     response_buffer: Array<u8>;
     status: AgentStatus;
     display_thinking: bool;
+    session_id: string;
     previous_response_id: string;
+    messages: Array<AgentMessage>;
     context: u32;
     cancel: bool;
     request_mutex: Semaphore;
+}
+
+struct AgentState {
+    url: string;
+    type: AgentType;
+    model: string;
+    last_response_id: string;
+    messages: Array<AgentMessage>;
+}
+
+struct AgentMessage {
+    type: AgentMessageType;
+    text: string;
+}
+
+enum AgentMessageType {
+    User = 1;
+    Thinking;
+    Response;
+}
+
+reset_agent_data(Workspace* workspace) {
+    if !string_is_empty(workspace.agent_data.session_id) {
+        free_allocation(workspace.agent_data.session_id.data);
+        workspace.agent_data.session_id = empty_string;
+    }
+
+    if !string_is_empty(workspace.agent_data.previous_response_id) {
+        free_allocation(workspace.agent_data.previous_response_id.data);
+        workspace.agent_data.previous_response_id = empty_string;
+    }
+
+    if workspace.agent_data.messages.length {
+        each message in workspace.agent_data.messages {
+            if !string_is_empty(message.text) {
+                free_allocation(message.text.data);
+            }
+        }
+        free_allocation(workspace.agent_data.messages.data);
+        workspace.agent_data.messages.length = 0;
+        workspace.agent_data.messages.data = null;
+    }
+
+    workspace.agent_data.context = 0;
+    workspace.agent_data.status = AgentStatus.Ready;
 }
 
 enum AgentStatus {
@@ -164,6 +211,8 @@ send_agent_message(int thread, JobData data) {
     if !send_agent_request(workspace, use_ssl, domain, port, request_text) {
         return;
     }
+
+    add_agent_message(workspace, AgentMessageType.User, message);
 
     workspace.agent_data.status = AgentStatus.Pending;
     trigger_window_update();
@@ -290,6 +339,7 @@ send_agent_message(int thread, JobData data) {
             }
 
             if response_state.function_calls.length {
+                flush_pending_message(workspace, &response_state);
                 request_text = handle_function_calls(workspace, model, domain, response_state.response_id, response_state.function_calls);
                 reset_response_state(&response_state);
 
@@ -316,6 +366,8 @@ send_agent_message(int thread, JobData data) {
         return;
     }
 
+    flush_pending_message(workspace, &response_state);
+
     if !string_is_empty(workspace.agent_data.previous_response_id) {
         free_allocation(workspace.agent_data.previous_response_id.data);
     }
@@ -328,6 +380,8 @@ send_agent_message(int thread, JobData data) {
         previous_response_id = response_id;
         status = AgentStatus.Done;
     }
+
+    save_agent_state(workspace);
 }
 
 add_agent_buffer_new_lines(Workspace* workspace, u32 count) {
@@ -806,6 +860,11 @@ struct AgentResponseState {
     pending_call_id: string;
     pending_call_arguments: Array<u8>;
     pending_call_arguments_length: u64;
+
+    // Message state
+    pending_message_type: AgentMessageType;
+    pending_message: Array<u8>;
+    pending_message_length: u64;
 }
 
 reset_response_state(AgentResponseState* state) {
@@ -841,8 +900,154 @@ reset_response_state(AgentResponseState* state) {
     }
     state.pending_call_arguments_length = 0;
 
+    if state.pending_message.length {
+        free_allocation(state.pending_message.data);
+        state.pending_message.length = 0;
+        state.pending_message.data = null;
+    }
+    state.pending_message_length = 0;
+    state.pending_message_type = cast(AgentMessageType, 0);
+
     state.openai_event = OpenAIResponseEvent.None;
     state.google_event = GoogleInteractionEvent.None;
+}
+
+add_agent_message(Workspace* workspace, AgentMessageType type, string text) {
+    if string_is_empty(text) return;
+
+    text_copy := text;
+    allocate_strings(&text_copy);
+    entry: AgentMessage = {
+        type = type;
+        text = text_copy;
+    }
+    array_insert(&workspace.agent_data.messages, entry, allocate, reallocate);
+}
+
+append_pending_message(Workspace* workspace, AgentResponseState* state, AgentMessageType type, string fragment) {
+    if string_is_empty(fragment) return;
+
+    if state.pending_message_length > 0 && state.pending_message_type != type {
+        flush_pending_message(workspace, state);
+    }
+
+    state.pending_message_type = type;
+    needed := state.pending_message_length + fragment.length;
+    if state.pending_message.length < needed {
+        new_size := (needed / 1024 + 1) * 1024;
+        resize_buffer(&state.pending_message, new_size);
+    }
+
+    memory_copy(state.pending_message.data + state.pending_message_length, fragment.data, fragment.length);
+    state.pending_message_length = needed;
+}
+
+flush_pending_message(Workspace* workspace, AgentResponseState* state) {
+    if state.pending_message_length == 0 return;
+
+    text: string = { length = state.pending_message_length; data = state.pending_message.data; }
+    add_agent_message(workspace, state.pending_message_type, text);
+    state.pending_message_length = 0;
+    state.pending_message_type = cast(AgentMessageType, 0);
+}
+
+save_agent_state(Workspace* workspace) {
+    model_index := workspace.agent_data.model;
+    if model_index < 0 || model_index >= models.length return;
+
+    model := models[model_index];
+    model_settings := agent_settings[model.api];
+
+    if string_is_empty(workspace.agent_data.session_id) {
+        workspace.agent_data.session_id = generate_session_id();
+    }
+
+    state: AgentState = {
+        url = model_settings.url;
+        type = model_settings.type;
+        model = model.name;
+        last_response_id = workspace.agent_data.previous_response_id;
+        messages = workspace.agent_data.messages;
+    }
+
+    // TODO Change to not use json
+    serialized := serialize_json(state);
+    defer free_allocation(serialized.data);
+
+    home_directory := get_environment_variable(home_environment_variable, allocate);
+    defer if !string_is_empty(home_directory) free_allocation(home_directory.data);
+
+    directory_name := sanitize_directory_name(workspace.directory);
+    defer free_allocation(directory_name.data);
+
+    state_file_path := format_string("%/Documents/%/agent/%/%", allocate, home_directory, application_name, directory_name, workspace.agent_data.session_id);
+    defer free_allocation(state_file_path.data);
+
+    create_directories_recursively(state_file_path);
+
+    opened, state_file := open_file(state_file_path, FileFlags.Create | FileFlags.Truncate);
+    if !opened {
+        log("Unable to write agent state file: '%'\n", state_file_path);
+        return;
+    }
+
+    write_buffer_to_file(state_file, serialized.data, serialized.length);
+    close_file(state_file);
+}
+
+string generate_session_id() {
+    a := cast(u32, random_integer());
+    b := cast(u32, random_integer());
+    c := cast(u32, random_integer());
+    d := cast(u32, random_integer());
+    perf := get_performance_counter();
+    a ^= cast(u32, perf & 0xFFFFFFFF);
+    b ^= cast(u32, perf >> 32);
+
+    return format_string("%-%-%-%-%", allocate,
+        uint_format(a, 16, 8),
+        uint_format(b >> 16, 16, 4),
+        uint_format((b & 0x0FFF) | 0x4000, 16, 4),
+        uint_format(((c >> 16) & 0x3FFF) | 0x8000, 16, 4),
+        uint_format((cast(u64, c & 0xFFFF) << 32) | cast(u64, d), 16, 12));
+}
+
+string sanitize_directory_name(string directory) {
+    trimmed := directory;
+    while trimmed.length > 0 && (trimmed[trimmed.length - 1] == '/' || trimmed[trimmed.length - 1] == '\\') {
+        trimmed.length--;
+    }
+
+    start: s64 = 0;
+    while start < trimmed.length && (trimmed[start] == '/' || trimmed[start] == '\\') {
+        start++;
+    }
+
+    if start >= trimmed.length {
+        result := "root";
+        allocate_strings(&result);
+        return result;
+    }
+
+    length := trimmed.length - start;
+    buffer := cast(u8*, allocate(length));
+    out_length: s64 = 0;
+
+    each i in start..trimmed.length - 1 {
+        c := trimmed[i];
+        if c == ':' {
+            continue;
+        }
+        if c == '/' || c == '\\' {
+            buffer[out_length++] = '_';
+        }
+        else {
+            buffer[out_length++] = c;
+        }
+    }
+
+    result: string = { length = out_length; data = buffer; }
+    return result;
 }
 
 string handle_function_calls(Workspace* workspace, AgentModel model, string domain, string response_id, Array<FunctionCall> function_calls) {
@@ -1043,10 +1248,12 @@ parse_openai_response(Workspace* workspace, string body, AgentResponseState* sta
                         case OpenAIResponseOutputContentType.output_text; {
                             add_to_agent_buffer(workspace, content.text);
                             add_agent_buffer_new_lines(workspace, 1);
+                            add_agent_message(workspace, AgentMessageType.Response, content.text);
                         }
                         case OpenAIResponseOutputContentType.reasoning_text; {
                             add_to_agent_buffer(workspace, content.text, BufferLineFlags.Thinking);
                             add_agent_buffer_new_lines(workspace, 2);
+                            add_agent_message(workspace, AgentMessageType.Thinking, content.text);
                         }
                     }
                 }
@@ -1093,15 +1300,21 @@ parse_openai_stream_chunk(Workspace* workspace, string chunk, AgentResponseState
             case OpenAIResponseEvent.ReasoningTextDelta; {
                 workspace.agent_data.status = AgentStatus.Thinking;
                 add_to_agent_buffer(workspace, event_data.delta, BufferLineFlags.Thinking);
+                append_pending_message(workspace, state, AgentMessageType.Thinking, event_data.delta);
             }
             case OpenAIResponseEvent.OutputTextDelta; {
                 workspace.agent_data.status = AgentStatus.Outputting;
                 add_to_agent_buffer(workspace, event_data.delta);
+                append_pending_message(workspace, state, AgentMessageType.Response, event_data.delta);
             }
             case OpenAIResponseEvent.ReasoningTextDone; {
+                flush_pending_message(workspace, state);
                 workspace.agent_data.status = AgentStatus.ThinkingComplete;
                 add_agent_buffer_new_lines(workspace, 2);
                 trigger_window_update();
+            }
+            case OpenAIResponseEvent.OutputTextDone; {
+                flush_pending_message(workspace, state);
             }
             case OpenAIResponseEvent.FunctionCallArgumentsDone; {
                 allocate_strings(&event_data.arguments);
@@ -1115,6 +1328,7 @@ parse_openai_stream_chunk(Workspace* workspace, string chunk, AgentResponseState
                 array_insert(&state.function_calls, function_call, allocate, reallocate);
             }
             case OpenAIResponseEvent.Completed; {
+                flush_pending_message(workspace, state);
                 allocate_strings(&event_data.response.id);
                 state.response_id = event_data.response.id;
                 workspace.agent_data.context = event_data.response.usage.total_tokens;
@@ -1380,11 +1594,13 @@ parse_google_response(Workspace* workspace, string body, AgentResponseState* sta
                 if !string_is_empty(step.text) {
                     add_to_agent_buffer(workspace, step.text);
                     add_agent_buffer_new_lines(workspace, 1);
+                    add_agent_message(workspace, AgentMessageType.Response, step.text);
                 }
                 each content in step.content {
                     if content.type == GoogleInteractionContentType.text && !string_is_empty(content.text) {
                         add_to_agent_buffer(workspace, content.text);
                         add_agent_buffer_new_lines(workspace, 1);
+                        add_agent_message(workspace, AgentMessageType.Response, content.text);
                     }
                     if content.summary.length {
                         free_allocation(content.summary.data);
@@ -1395,16 +1611,19 @@ parse_google_response(Workspace* workspace, string body, AgentResponseState* sta
                 if !string_is_empty(step.text) {
                     add_to_agent_buffer(workspace, step.text, BufferLineFlags.Thinking);
                     add_agent_buffer_new_lines(workspace, 2);
+                    add_agent_message(workspace, AgentMessageType.Thinking, step.text);
                 }
                 each content in step.content {
                     if !string_is_empty(content.text) {
                         add_to_agent_buffer(workspace, content.text, BufferLineFlags.Thinking);
                         add_agent_buffer_new_lines(workspace, 2);
+                        add_agent_message(workspace, AgentMessageType.Thinking, content.text);
                     }
                     each summary in content.summary {
                         if !string_is_empty(summary.text) {
                             add_to_agent_buffer(workspace, summary.text, BufferLineFlags.Thinking);
                             add_agent_buffer_new_lines(workspace, 2);
+                            add_agent_message(workspace, AgentMessageType.Thinking, summary.text);
                         }
                     }
                     if content.summary.length {
@@ -1444,17 +1663,20 @@ parse_google_response(Workspace* workspace, string body, AgentResponseState* sta
                 if !string_is_empty(output.text) {
                     add_to_agent_buffer(workspace, output.text);
                     add_agent_buffer_new_lines(workspace, 1);
+                    add_agent_message(workspace, AgentMessageType.Response, output.text);
                 }
             }
             case GoogleInteractionContentType.thought; {
                 if !string_is_empty(output.text) {
                     add_to_agent_buffer(workspace, output.text, BufferLineFlags.Thinking);
                     add_agent_buffer_new_lines(workspace, 2);
+                    add_agent_message(workspace, AgentMessageType.Thinking, output.text);
                 }
                 each summary in output.summary {
                     if !string_is_empty(summary.text) {
                         add_to_agent_buffer(workspace, summary.text, BufferLineFlags.Thinking);
                         add_agent_buffer_new_lines(workspace, 2);
+                        add_agent_message(workspace, AgentMessageType.Thinking, summary.text);
                     }
                 }
             }
@@ -1566,12 +1788,14 @@ parse_google_stream_chunk(Workspace* workspace, string chunk, AgentResponseState
                             if !string_is_empty(thought_text) {
                                 workspace.agent_data.status = AgentStatus.Thinking;
                                 add_to_agent_buffer(workspace, thought_text, BufferLineFlags.Thinking);
+                                append_pending_message(workspace, state, AgentMessageType.Thinking, thought_text);
                             }
                         }
                         case GoogleInteractionDeltaType.text; {
                             if !string_is_empty(event_data.delta.text) {
                                 workspace.agent_data.status = AgentStatus.Outputting;
                                 add_to_agent_buffer(workspace, event_data.delta.text);
+                                append_pending_message(workspace, state, AgentMessageType.Response, event_data.delta.text);
                             }
                         }
                         case GoogleInteractionDeltaType.function_call; {
@@ -1640,6 +1864,7 @@ parse_google_stream_chunk(Workspace* workspace, string chunk, AgentResponseState
                 }
                 case GoogleInteractionEvent.StepStop;
                 case GoogleInteractionEvent.ContentStop; {
+                    flush_pending_message(workspace, state);
                     if workspace.agent_data.status == AgentStatus.Thinking {
                         workspace.agent_data.status = AgentStatus.ThinkingComplete;
                         add_agent_buffer_new_lines(workspace, 2);
@@ -1697,6 +1922,7 @@ parse_google_stream_chunk(Workspace* workspace, string chunk, AgentResponseState
                 }
                 case GoogleInteractionEvent.InteractionComplete;
                 case GoogleInteractionEvent.InteractionCompleted; {
+                    flush_pending_message(workspace, state);
                     if !string_is_empty(event_data.interaction.id) {
                         if !string_is_empty(state.response_id) {
                             free_allocation(state.response_id.data);

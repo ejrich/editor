@@ -234,6 +234,7 @@ init_workspace(Workspace* workspace) {
 
     load_local_settings(workspace);
     clear_terminal_buffer_window(workspace);
+    reset_agent_data(workspace);
     clear_buffer_and_window(&workspace.agent_data.buffer, &workspace.agent_data.buffer_window);
     workspace.terminal_data.directory = workspace.directory;
 }
