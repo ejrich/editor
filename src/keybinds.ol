@@ -2,7 +2,6 @@ keybinds_buffer: Buffer;
 keybinds_window: BufferWindow;
 
 load_keybinds() {
-    home_directory := get_environment_variable(home_environment_variable, temp_allocate);
     keybinds_file_path = format_string("%/Documents/%/keybinds", allocate, home_directory, application_name);
 
     keybinds_buffer = {

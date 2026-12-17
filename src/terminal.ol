@@ -476,13 +476,11 @@ handle_command(Workspace* workspace) {
     arg0 := args[0];
     if arg0 == "cd" {
         if args.length == 1 {
-            home_directory := get_environment_variable(home_environment_variable, allocate);
             change_terminal_directory(workspace, home_directory);
         }
         else if args.length == 2 {
             arg1 := args[1];
             if arg1 == "~" {
-                home_directory := get_environment_variable(home_environment_variable, allocate);
                 change_terminal_directory(workspace, home_directory);
             }
             else {
@@ -515,7 +513,7 @@ handle_command(Workspace* workspace) {
 }
 
 change_terminal_directory(Workspace* workspace, string new_directory) {
-    if workspace.terminal_data.directory.data != workspace.directory.data {
+    if workspace.terminal_data.directory.data != workspace.directory.data && workspace.terminal_data.directory.data != home_directory.data {
         free_allocation(workspace.terminal_data.directory.data);
     }
     workspace.terminal_data.directory = new_directory;

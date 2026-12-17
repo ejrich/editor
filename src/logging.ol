@@ -3,7 +3,6 @@ init_logging() {
         parse_timezone_file();
     }
 
-    home_directory := get_environment_variable(home_environment_variable, temp_allocate);
     log_file_path := temp_string(home_directory, "/Documents/", application_name, "/log/run.log");
 
     create_directories_recursively(log_file_path);

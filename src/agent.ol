@@ -974,14 +974,8 @@ save_agent_state(Workspace* workspace) {
     serialized := serialize_json(state);
     defer free_allocation(serialized.data);
 
-    home_directory := get_environment_variable(home_environment_variable, allocate);
-    defer if !string_is_empty(home_directory) free_allocation(home_directory.data);
-
     directory_name := sanitize_directory_name(workspace.directory);
-    defer free_allocation(directory_name.data);
-
-    state_file_path := format_string("%/Documents/%/agent/%/%", allocate, home_directory, application_name, directory_name, workspace.agent_data.session_id);
-    defer free_allocation(state_file_path.data);
+    state_file_path := temp_string(home_directory, "/Documents/", application_name, "/agent/", directory_name, "/", workspace.agent_data.session_id);
 
     create_directories_recursively(state_file_path);
 
@@ -1012,7 +1006,7 @@ string generate_session_id() {
         uint_format((cast(u64, c & 0xFFFF) << 32) | cast(u64, d), 16, 12));
 }
 
-string sanitize_directory_name(string directory) {
+string sanitize_directory_name(string directory) #inline {
     trimmed := directory;
     while trimmed.length > 0 && (trimmed[trimmed.length - 1] == '/' || trimmed[trimmed.length - 1] == '\\') {
         trimmed.length--;
@@ -1024,13 +1018,11 @@ string sanitize_directory_name(string directory) {
     }
 
     if start >= trimmed.length {
-        result := "root";
-        allocate_strings(&result);
-        return result;
+        return "/";
     }
 
     length := trimmed.length - start;
-    buffer := cast(u8*, allocate(length));
+    buffer: Array<u8>[length];
     out_length: s64 = 0;
 
     each i in start..trimmed.length - 1 {
@@ -1046,7 +1038,7 @@ string sanitize_directory_name(string directory) {
         }
     }
 
-    result: string = { length = out_length; data = buffer; }
+    result: string = { length = out_length; data = buffer.data; }
     return result;
 }
 

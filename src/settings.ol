@@ -94,7 +94,6 @@ struct AppearanceSettings {
 appearance: AppearanceSettings;
 
 load_settings() {
-    home_directory := get_environment_variable(home_environment_variable, temp_allocate);
     settings_file_path = format_string("%/Documents/%/settings", allocate, home_directory, application_name);
 
     settings_buffer = {

@@ -36,11 +36,6 @@ main() {
     }
     else {
         workspace := get_workspace();
-        home_directory := get_environment_variable(home_environment_variable, temp_allocate);
-        while home_directory.length > 1 && (home_directory[home_directory.length - 1] == '/' || home_directory[home_directory.length - 1] == '\\') {
-            home_directory.length--;
-        }
-
         if workspace.directory != home_directory {
             open_files_list();
         }
@@ -349,6 +344,8 @@ string get_working_directory() {
     return directory;
 }
 
+home_directory: string;
+
 #private
 
 running := true;
@@ -361,6 +358,7 @@ program_directory: string;
 init_subsystems() {
     init_exception_handler();
     init_memory();
+    get_home_directory();
     init_logging();
     init_workspaces();
     init_display();
@@ -391,4 +389,11 @@ deinit_subsystems() {
     deallocate_arenas();
 
     deinit_logging();
+}
+
+get_home_directory() {
+    home_directory = get_environment_variable(home_environment_variable, allocate);
+    while home_directory.length > 1 && (home_directory[home_directory.length - 1] == '/' || home_directory[home_directory.length - 1] == '\\') {
+        home_directory.length--;
+    }
 }
