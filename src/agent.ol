@@ -1018,7 +1018,7 @@ string sanitize_directory_name(string directory) #inline {
     }
 
     if start >= trimmed.length {
-        return "/";
+        return "root";
     }
 
     length := trimmed.length - start;
@@ -1179,6 +1179,7 @@ parse_openai_models_response(u32 api_index, string body) {
 
 string build_openai_function_call_results_request(Workspace* workspace, AgentModel model, string domain, string response_id, Array<FunctionCallResult> results) {
     function_call_outputs: Array<OpenAIResponseOutput>[results.length];
+    clear_memory(function_call_outputs.data, results.length * size_of(OpenAIResponseOutput));
 
     each result, i in results {
         function_call_outputs[i] = {
@@ -1516,6 +1517,7 @@ parse_google_models_response(u32 api_index, string body) {
 
 string build_google_function_call_results_request(Workspace* workspace, AgentModel model, string domain, string response_id, Array<FunctionCallResult> results) {
     function_call_results: Array<GoogleInteractionContent>[results.length];
+    clear_memory(function_call_results.data, results.length * size_of(GoogleInteractionContent));
 
     each result, i in results {
         function_call_results[i] = {
