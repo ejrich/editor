@@ -612,41 +612,54 @@ free_memory_block(MemoryBlock* block) {
     }
 
     merge_blocks(block.next, block, block.next);
-    merge_blocks(block.previous, block.previous, block);
-
-    block.used = false;
-    block.locked = false;
+    if !merge_blocks(block.previous, block.previous, block) {
+        block.used = false;
+        block.locked = false;
+    }
 }
 
-merge_blocks(MemoryBlock* check_block, MemoryBlock* previous, MemoryBlock* next) {
-    if previous == null || next == null return;
+bool merge_blocks(MemoryBlock* check_block, MemoryBlock* previous, MemoryBlock* next) {
+    if previous == null || next == null return false;
 
+    merged: bool;
     if check_block != null && !check_block.used && !check_block.locked && verify_checksum(check_block) && !compare_exchange(&check_block.locked, true, false) {
-        next_next := next.next;
-        if next_next {
-            // Only merge if next.next can be locked
-            if !next_next.locked && !compare_exchange(&next_next.locked, true, false) {
-                next_next.previous = previous;
-                set_checksum(next_next);
-                next_next.locked = false;
+        if !check_block.used && verify_checksum(check_block) && previous.next == next && next.previous == previous {
+            next_next := next.next;
+            if next_next {
+                // Only merge if next.next can be locked
+                if !next_next.locked && !compare_exchange(&next_next.locked, true, false) {
+                    if verify_checksum(next_next) && next_next.previous == next {
+                        next_next.previous = previous;
+                        set_checksum(next_next);
 
-                previous.next = next_next;
+                        previous.next = next_next;
+                        previous.size += size_of(MemoryBlock) + next.size;
+                        set_checksum(previous);
+
+                        clear_block(next);
+                        next.used = false;
+                        next.locked = false;
+                        merged = true;
+                    }
+                    next_next.locked = false;
+                }
+            }
+            else {
+                previous.next = null;
                 previous.size += size_of(MemoryBlock) + next.size;
                 set_checksum(previous);
 
                 clear_block(next);
+                next.used = false;
+                next.locked = false;
+                merged = true;
             }
-        }
-        else {
-            previous.next = null;
-            previous.size += size_of(MemoryBlock) + next.size;
-            set_checksum(previous);
-
-            clear_block(next);
         }
 
         check_block.locked = false;
     }
+
+    return merged;
 }
 
 // Line allocation
