@@ -10,6 +10,7 @@ draw_buffers() {
         draw_divider(bottom_window == null);
     }
 
+    semaphore_wait(&workspace.buffers_mutex);
     if workspace.left_window.displayed {
         draw_buffer_window(workspace, workspace.left_window.buffer_window, -1.0, workspace.current_window == SelectedWindow.Left && !bottom_focused, !workspace.right_window.displayed, false);
     }
@@ -25,6 +26,7 @@ draw_buffers() {
     if bottom_window {
         draw_buffer_window(workspace, bottom_window, -1.0, bottom_focused && bottom_selected, bottom_full_width, true);
     }
+    semaphore_release(&workspace.buffers_mutex);
 
     draw_debugger_views(workspace);
 
@@ -387,7 +389,7 @@ BufferWindow* open_file_buffer(string path, bool allocate_path, bool reload = fa
 }
 
 Buffer* open_workspace_file_buffer(Workspace* workspace, string path, string relative_path) {
-    buffer_index := get_or_open_file_buffer(workspace, path, relative_path, true, false);
+    buffer_index := get_or_open_file_buffer(workspace, path, relative_path, true, false, true);
     if buffer_index < 0 return null;
 
     return &workspace.buffers[buffer_index];

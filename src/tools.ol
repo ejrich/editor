@@ -42,8 +42,15 @@ string, bool read_file_text(Workspace* workspace, ReadFileArguments args, ReadFi
     path := temp_string(workspace.directory, "/", args.file);
     if !file_exists(path) return "{\"success\":false,\"error\":\"File doesn't exist\"}", false;
 
+    semaphore_wait(&workspace.buffers_mutex);
     buffer := open_workspace_file_buffer(workspace, path, args.file);
-    if buffer == null return "{\"success\":false,\"error\":\"Unable to load file\"}", false;
+    if buffer == null {
+        semaphore_release(&workspace.buffers_mutex);
+        return "{\"success\":false,\"error\":\"Unable to load file\"}", false;
+    }
+
+    text := read_buffer_lines(buffer, 1, buffer.line_count);
+    semaphore_release(&workspace.buffers_mutex);
 
     update_message := temp_string("Read '", args.file, "'\n");
     add_to_agent_buffer(workspace, update_message);
@@ -51,7 +58,7 @@ string, bool read_file_text(Workspace* workspace, ReadFileArguments args, ReadFi
     output = {
         success = true;
         file = args.file;
-        text = read_buffer_lines(buffer, 1, buffer.line_count);
+        text = text;
     }
 
     output_json := serialize_json(output);
@@ -88,23 +95,30 @@ string, bool read_file_lines(Workspace* workspace, ReadFileLineArguments args, R
     path := temp_string(workspace.directory, "/", args.file);
     if !file_exists(path) return "{\"success\":false,\"error\":\"File doesn't exist\"}", false;
 
+    semaphore_wait(&workspace.buffers_mutex);
     buffer := open_workspace_file_buffer(workspace, path, args.file);
-    if buffer == null return "{\"success\":false,\"error\":\"Unable to load file\"}", false;
-
-    update_message := format_string("Read '%' lines %-%\n", allocate, args.file, args.start, args.end);
-    add_to_agent_buffer(workspace, update_message);
-    free_allocation(update_message.data);
+    if buffer == null {
+        semaphore_release(&workspace.buffers_mutex);
+        return "{\"success\":false,\"error\":\"Unable to load file\"}", false;
+    }
 
     start_line := clamp(args.start, 1, buffer.line_count);
     end_line := clamp(args.end, 1, buffer.line_count);
     if end_line < start_line end_line = start_line;
+
+    text := read_buffer_lines(buffer, start_line, end_line);
+    semaphore_release(&workspace.buffers_mutex);
+
+    update_message := format_string("Read '%' lines %-%\n", allocate, args.file, args.start, args.end);
+    add_to_agent_buffer(workspace, update_message);
+    free_allocation(update_message.data);
 
     output = {
         success = true;
         file = args.file;
         start_line = start_line;
         end_line = end_line;
-        text = read_buffer_lines(buffer, start_line, end_line);
+        text = text;
     }
 
     output_json := serialize_json(output);
@@ -132,15 +146,21 @@ string, bool create_file(Workspace* workspace, CreateFileArguments args, CreateF
     path := temp_string(workspace.directory, "/", args.file_path);
     if file_exists(path) return "{\"success\":false,\"error\":\"File already exists\"}", false;
 
+    semaphore_wait(&workspace.buffers_mutex);
     buffer := open_workspace_file_buffer(workspace, path, args.file_path);
-    if buffer == null return "{\"success\":false,\"error\":\"Unable to create file\"}", false;
+    if buffer == null {
+        semaphore_release(&workspace.buffers_mutex);
+        return "{\"success\":false,\"error\":\"Unable to create file\"}", false;
+    }
+
+    add_text_to_end_of_buffer(buffer, args.text, false);
+    success, lines, bytes, saved_file := save_buffer(workspace, buffer);
+    semaphore_release(&workspace.buffers_mutex);
 
     update_message := format_string("Created '%' with % bytes\n", allocate, args.file_path, args.text.length);
     add_to_agent_buffer(workspace, update_message);
     free_allocation(update_message.data);
 
-    add_text_to_end_of_buffer(buffer, args.text, false);
-    success, lines, bytes, saved_file := save_buffer(workspace, buffer);
     if !success return "{\"success\":false,\"error\":\"Unable to save file\"}", false;
 
     output = {
@@ -191,8 +211,10 @@ string, bool write_file(Workspace* workspace, WriteFileArguments args, WriteFile
     path := temp_string(workspace.directory, "/", args.file);
     if !file_exists(path) return "{\"success\":false,\"error\":\"File doesn't exist\"}", false;
 
+    semaphore_wait(&workspace.buffers_mutex);
     buffer := open_workspace_file_buffer(workspace, path, args.file);
     if buffer == null {
+        semaphore_release(&workspace.buffers_mutex);
         return "{\"success\":false,\"error\":\"Unable to open file\"}", false;
     }
 
@@ -266,12 +288,13 @@ string, bool write_file(Workspace* workspace, WriteFileArguments args, WriteFile
         }
     }
 
+    calculate_line_digits(buffer);
+    saved, lines, bytes, saved_file := save_buffer(workspace, buffer);
+    semaphore_release(&workspace.buffers_mutex);
+
     update_message := format_string("Wrote to '%' +% -%\n", allocate, args.file, output.lines_written, output.lines_deleted);
     add_to_agent_buffer(workspace, update_message);
     free_allocation(update_message.data);
-
-    calculate_line_digits(buffer);
-    saved, lines, bytes, saved_file := save_buffer(workspace, buffer);
 
     free_allocation(args.write_commands.data);
 
@@ -308,6 +331,7 @@ string, bool rename_file(Workspace* workspace, RenameFileArguments args, RenameF
     if file_exists(new_path) return "{\"success\":false,\"error\":\"New file already exists\"}", false;
 
     buffer_exists := false;
+    semaphore_wait(&workspace.buffers_mutex);
     each buffer in workspace.buffers {
         if buffer.relative_path == args.file {
             new_relative_path := args.new_path;
@@ -322,12 +346,14 @@ string, bool rename_file(Workspace* workspace, RenameFileArguments args, RenameF
                 buffer.relative_path = old_path;
                 buffer.path_allocated = old_path_allocated;
                 free_allocation(new_relative_path.data);
+                semaphore_release(&workspace.buffers_mutex);
                 return "{\"success\":false,\"error\":\"Unable to save new file\"}", false;
             }
             if old_path_allocated {
                 free_allocation(old_path.data);
             }
             if !delete_file(path) {
+                semaphore_release(&workspace.buffers_mutex);
                 return "{\"success\":false,\"error\":\"Unable to delete old file\"}", false;
             }
 
@@ -335,6 +361,7 @@ string, bool rename_file(Workspace* workspace, RenameFileArguments args, RenameF
             break;
         }
     }
+    semaphore_release(&workspace.buffers_mutex);
 
     if !buffer_exists {
         create_directories_recursively(new_path);
