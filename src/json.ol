@@ -383,7 +383,7 @@ u64 parse_json(string text, u64 i, void* pointer, StructTypeInfo* type) {
                 field_pointer := pointer + matched_field.offset;
                 i = parse_json_value(text, i, field_pointer, matched_field.type_info);
             }
-            else {
+            else if i < text.length {
                 char = text[i];
                 _: string;
                 if char == '"' {

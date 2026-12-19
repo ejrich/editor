@@ -108,6 +108,7 @@ bool start_command(string command, string directory, ProcessData* process_data, 
 
         current_directory: u8*;
         if !string_is_empty(directory) {
+            directory = temp_string(directory);
             current_directory = directory.data;
         }
 
@@ -179,6 +180,7 @@ bool start_command(string command, string directory, ProcessData* process_data, 
             }
 
             if !string_is_empty(directory) {
+                directory = temp_string(directory);
                 chdir(directory.data);
             }
 

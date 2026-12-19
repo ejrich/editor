@@ -220,7 +220,7 @@ bool, string, string parse_settings_line(string file, u32* index) {
         i++;
     }
 
-    if file[i] == '\n' || i >= file.length {
+    if i >= file.length || file[i] == '\n' {
         *index = i;
         return false, name, empty_string;
     }

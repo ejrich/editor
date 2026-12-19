@@ -21,6 +21,7 @@ string, bool open_file_command(string path) {
 [command, w]
 string, bool save_current_buffer() {
     buffer_window, buffer := get_current_window_and_buffer();
+    if buffer == null return empty_string, false;
 
     if buffer.read_only {
         return "Unable to save read only buffer", false;
@@ -183,6 +184,7 @@ string, bool toggle_hex_view() {
 
 
     buffer := get_buffer_from_window(buffer_window);
+    if buffer == null return empty_string, false;
 
     buffer.hex_view = !buffer.hex_view;
     if buffer.hex_view {

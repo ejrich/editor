@@ -3,6 +3,7 @@
 // Multithreading
 init_thread_pool() {
     thread_count = get_processors();
+    if thread_count < 2 thread_count = 2;
     max_thread_count := thread_count - 1;
 
     low_priority_count := max_thread_count / 2;

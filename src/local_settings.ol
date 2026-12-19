@@ -94,6 +94,7 @@ load_local_settings(Workspace* workspace) {
                 }
             }
 
+            if i >= local_settings_file.length break;
             success, name, value := parse_settings_line(local_settings_file, &i);
 
             // Parse settings

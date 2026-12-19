@@ -811,8 +811,10 @@ init_exception_handler() {
             array_insert(&files, entry);
         }
 
-        current_address, file, line, column: u64;
-        current_file, current_line, current_column: u64;
+        current_address, line, column: u64;
+        file: u64 = 1;
+        current_file: u64 = 1;
+        current_line, current_column: u64;
         while i < length {
             opcode := *cast(DwarfLineOpcode*, data + i++);
             switch opcode {
@@ -867,8 +869,14 @@ init_exception_handler() {
                     line += line_base + (adjusted_opcode % line_range);
 
                     if address <= current_address {
+                        if current_file == 0 || current_file > files.length {
+                            return false, 0, 0, empty_string, empty_string;
+                        }
                         file_entry := files[current_file - 1];
-                        directory := directories[file_entry.directory];
+                        directory := empty_string;
+                        if file_entry.directory < directories.length {
+                            directory = directories[file_entry.directory];
+                        }
                         return true, current_line + 1, current_column, directory, file_entry.file;
                     }
 

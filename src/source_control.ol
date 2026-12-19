@@ -249,7 +249,7 @@ string, u32 line_to_entry(BufferLine* line, int status_index) {
                     length = value.length - workspace.directory.length;
                     data = value.data + workspace.directory.length;
                 }
-                if relative_path[0] == '\\' || relative_path[0] == '/' {
+                if relative_path.length > 0 && (relative_path[0] == '\\' || relative_path[0] == '/') {
                     relative_path.length--;
                     relative_path.data = relative_path.data + 1;
                 }
