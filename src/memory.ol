@@ -86,14 +86,25 @@ void* allocate(u64 size) {
             if !block.used && block.size >= size {
                 // Try to obtain a lock on the block
                 if !compare_exchange(&block.locked, true, false) {
-                    result: void* = block + 1;
+                    if !verify_checksum(block) {
+                        block.locked = false;
+                        retry = true;
+                        break;
+                    }
 
-                    insert_memory_block_if_possible(block, size, result);
-                    clear_memory(result, size);
-                    set_checksum(block);
-                    block.used = true;
+                    if !block.used && block.size >= size {
+                        result: void* = block + 1;
+
+                        insert_memory_block_if_possible(block, size, result);
+                        clear_memory(result, size);
+                        set_checksum(block);
+                        block.used = true;
+                        block.locked = false;
+                        return result;
+                    }
+
+                    next = block.next;
                     block.locked = false;
-                    return result;
                 }
             }
 
