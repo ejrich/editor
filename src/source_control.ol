@@ -385,9 +385,11 @@ draw_status(ListEntry entry, float x, float y, u32 max_chars_per_line) {
                 }
             }
 
-            if entry.name.length + 4 > max_chars_per_line {
+            if max_chars_per_line <= 4 {
+                entry.name.length = 0;
+            }
+            else if entry.name.length + 4 > max_chars_per_line {
                 entry.name.length = max_chars_per_line - 4;
-                if entry.name.length < 0 entry.name.length = 0;
             }
 
             render_text(settings.font_size, x, y, appearance.font_color, vec4(), "% % %", status1, status2, entry.name);
@@ -401,9 +403,11 @@ draw_status(ListEntry entry, float x, float y, u32 max_chars_per_line) {
         }
         case SourceControl.Svn; {
             status := svn_status_to_string(cast(SvnStatus, entry.value1));
-            if entry.name.length + 2 > max_chars_per_line {
+            if max_chars_per_line <= 2 {
+                entry.name.length = 0;
+            }
+            else if entry.name.length + 2 > max_chars_per_line {
                 entry.name.length = max_chars_per_line - 2;
-                if entry.name.length < 0 entry.name.length = 0;
             }
 
             render_text(settings.font_size, x, y, appearance.font_color, vec4(), "% %", status, entry.name);

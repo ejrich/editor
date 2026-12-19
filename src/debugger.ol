@@ -2127,7 +2127,9 @@ clear_debug_value(DebugValue* value) {
         }
 
         free_allocation(value.struct_field_values.data);
+        value.struct_field_values.data = null;
         value.struct_field_values.length = 0;
+        value.is_struct = false;
     }
 
     if value.pointer_value {

@@ -416,7 +416,7 @@ int get_or_open_file_buffer(Workspace* workspace, string path, string relative_p
 
         line := allocate_line();
         buffer: Buffer = {
-            path_allocated = allocate_path || reload;
+            path_allocated = allocate_path;
             relative_path = relative_path;
             syntax = get_syntax_for_file(path);
             line_count = 1;
@@ -457,6 +457,7 @@ int get_or_open_file_buffer(Workspace* workspace, string path, string relative_p
         if reload && buffer_index >= 0 {
             old_buffer := workspace.buffers[buffer_index];
             buffer = {
+                path_allocated = allocate_path || old_buffer.path_allocated;
                 last_change = old_buffer.last_change;
                 next_change = old_buffer.next_change;
             }
@@ -878,9 +879,13 @@ string get_selected_text() {
         }
         else {
             start_cursor, end_cursor := get_visual_start_and_end_cursors(buffer_window);
-            result = {
-                length = clamp(end_cursor - start_cursor + 1, 0, line_buffer_length);
-                data = line.data.data + start_cursor;
+            max_length := clamp(line.length, 0, line_buffer_length);
+            if start_cursor < max_length {
+                end_cursor = clamp(end_cursor, start_cursor, max_length - 1);
+                result = {
+                    length = end_cursor - start_cursor + 1;
+                    data = line.data.data + start_cursor;
+                }
             }
         }
     }
@@ -1113,9 +1118,11 @@ copy_selected(BufferWindow* buffer_window, Buffer* buffer, u32 line_1, u32 curso
                 copy_string.data[i++] = '\n';
             }
             else if current_line == end_line {
-                if !include_end end_cursor--;
-                if end_cursor > 0 {
+                if include_end {
                     i = copy_line_into_buffer(copy_string.data, current_line, i, 0, end_cursor);
+                }
+                else if end_cursor > 0 {
+                    i = copy_line_into_buffer(copy_string.data, current_line, i, 0, end_cursor - 1);
                 }
             }
             else {
@@ -2304,7 +2311,7 @@ delete_cursor(bool back, u32 cursor_changes) {
         }
         else {
             start = buffer_window.cursor;
-            end = buffer_window.cursor + cursor_changes;
+            end = clamp(buffer_window.cursor + cursor_changes, 0, line.length);
         }
 
         length := end - start;
@@ -2313,8 +2320,8 @@ delete_cursor(bool back, u32 cursor_changes) {
             data = allocate(length);
         }
 
-        each i in start..end {
-            copy_string[i - start] = get_char(line, i);
+        each i in length {
+            copy_string[i] = get_char(line, start + i);
         }
 
         buffer_window.cursor = delete_from_line(line, start, end, false);
@@ -5090,7 +5097,7 @@ merge_lines(Buffer* buffer, BufferLine* start_line, BufferLine* end_line, u32 en
                     if beginning_end_line <= index {
                         add_text_to_end_of_line(start_line, child.data.data, child.length);
                     }
-                    else {
+                    else if beginning_end_line < index + child.length {
                         start := beginning_end_line - index;
                         copy_section := child.length - start;
                         add_text_to_end_of_line(start_line, child.data.data + start, copy_section);

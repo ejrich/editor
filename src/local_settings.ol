@@ -161,11 +161,13 @@ close_local_settings(Workspace* workspace) {
     if workspace.excluded_directories.length {
         workspace.excluded_directories.length = 0;
         free_allocation(workspace.excluded_directories.data);
+        workspace.excluded_directories.data = null;
     }
 
     if workspace.excluded_extensions.length {
         workspace.excluded_extensions.length = 0;
         free_allocation(workspace.excluded_extensions.data);
+        workspace.excluded_extensions.data = null;
     }
 
     workspace.local_settings.source_control = SourceControl.None;
@@ -177,6 +179,7 @@ close_local_settings(Workspace* workspace) {
     if workspace.command_keybinds.length {
         workspace.command_keybinds.length = 0;
         free_allocation(workspace.command_keybinds.data);
+        workspace.command_keybinds.data = null;
     }
 }
 
