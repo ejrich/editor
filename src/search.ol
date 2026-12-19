@@ -687,11 +687,29 @@ file_entries_block_size := 50; #const
 
 // Search functions
 Array<ListEntry> get_search_results() {
-    return search_results;
+    semaphore_wait(&search_result_mutex);
+    if search_results.length > displayed_search_results.length {
+        if search_results_allocated > displayed_search_results_allocated {
+            displayed_search_results_allocated = search_results_allocated;
+            new_data := allocate(displayed_search_results_allocated * size_of(ListEntry));
+            if displayed_search_results.length {
+                memory_copy(new_data, displayed_search_results.data, displayed_search_results.length * size_of(ListEntry));
+            }
+            free_allocation(displayed_search_results.data);
+            displayed_search_results.data = new_data;
+        }
+
+        new_count := search_results.length - displayed_search_results.length;
+        memory_copy(displayed_search_results.data + displayed_search_results.length, search_results.data + displayed_search_results.length, new_count * size_of(ListEntry));
+        displayed_search_results.length = search_results.length;
+    }
+    semaphore_release(&search_result_mutex);
+
+    return displayed_search_results;
 }
 
 int get_total_search_results() {
-    return search_results.length;
+    return displayed_search_results.length;
 }
 
 get_file_at_line(int thread, JobData data) {
@@ -729,13 +747,15 @@ change_search_filter(string filter) {
     cancel_current_search();
 
     search_results.length = 0;
+    displayed_search_results.length = 0;
     each results_string in search_results_strings {
         results_string.cursor = 0;
     }
 
     if !string_is_empty(filter) {
         data: JobData;
-        data.string = filter;
+        data.string = copy_string(filter);
+        running_search = true;
         queue_work(&low_priority_queue, search_text_in_files, data);
     }
 }
@@ -767,7 +787,8 @@ draw_search_result(ListEntry entry, float x, float y, u32 max_chars_per_line) {
 }
 
 open_file_at_line(int key) {
-    search_result := search_results[key];
+    if key < 0 || key >= displayed_search_results.length return;
+    search_result := displayed_search_results[key];
     file := get_full_path(search_result.name, search_result.directory);
     buffer_window := open_file_buffer(file, true);
     buffer_window.line = search_result.value1 - 1;
@@ -802,6 +823,7 @@ cancel_current_search() {
 }
 
 search_results: Array<ListEntry>;
+displayed_search_results: Array<ListEntry>;
 search_filter: string;
 searches_in_progress: u32;
 search_result_mutex: Semaphore;
@@ -817,6 +839,7 @@ search_results_cache_filter: string;
 search_results_cache_string_pointer: void*;
 
 search_results_allocated := 0;
+displayed_search_results_allocated := 0;
 search_results_block_size := 100; #const
 max_search_results := 5000; #const
 
@@ -824,13 +847,15 @@ running_search := false;
 cancel_search := false;
 
 search_text_in_files(int thread, JobData data) {
-    running_search = true;
     searches_in_progress = 0;
 
     defer {
+        free_allocation(data.string.data);
         running_search = false;
         cancel_search = false;
     }
+
+    if cancel_search return;
 
     search_filter = { length = 0; data = allocate(data.string.length); }
     defer {
