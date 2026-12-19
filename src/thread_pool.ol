@@ -24,6 +24,7 @@ struct WorkQueue {
     end: u64;
     count: u64;
     completed: u64;
+    mutex: Semaphore;
     semaphore: Semaphore;
     entries: Array<QueueItem>[queue_size];
 }
@@ -58,25 +59,20 @@ queue_work(WorkQueue* queue, Callback callback) {
 }
 
 queue_work(WorkQueue* queue, Callback callback, JobData data) {
-    current_end := queue.end;
-    next_end := (current_end + 1) % queue_size;
-    while next_end == queue.start {
-        current_end = queue.end;
-        next_end = (current_end + 1) % queue_size;
-    }
-
-    while current_end != compare_exchange(&queue.end, next_end, current_end) {
-        current_end = queue.end;
-        next_end = (current_end + 1) % queue_size;
-        while next_end == queue.start {
-            current_end = queue.end;
-            next_end = (current_end + 1) % queue_size;
+    while true {
+        semaphore_wait(&queue.mutex);
+        next_end := (queue.end + 1) % queue_size;
+        if next_end != queue.start {
+            queue.entries[queue.end] = { callback = callback; data = data; }
+            queue.end = next_end;
+            atomic_increment(&queue.count);
+            semaphore_release(&queue.mutex);
+            semaphore_release(&queue.semaphore);
+            return;
         }
+        semaphore_release(&queue.mutex);
+        sleep(1);
     }
-
-    queue.entries[current_end] = { callback = callback; data = data; }
-    atomic_increment(&queue.count);
-    semaphore_release(&queue.semaphore);
 }
 
 complete_work(WorkQueue* queue) {
@@ -95,6 +91,7 @@ thread_count: int;
 thread_index := 0;
 
 init_work_queue(WorkQueue* queue, int thread_count) {
+    create_semaphore(&queue.mutex, initial_value = 1);
     create_semaphore(&queue.semaphore, 65536);
 
     each i in thread_count {
@@ -122,20 +119,18 @@ struct QueueItem {
 }
 
 bool execute_queued_item(WorkQueue* queue, int thread_index) {
-    current_start := queue.start;
-    next_start := (current_start + 1) % queue_size;
-
-    if current_start == queue.end {
+    semaphore_wait(&queue.mutex);
+    if queue.start == queue.end {
+        semaphore_release(&queue.mutex);
         return true;
     }
 
-    index := compare_exchange(&queue.start, next_start, current_start);
+    queue_item := queue.entries[queue.start];
+    queue.start = (queue.start + 1) % queue_size;
+    semaphore_release(&queue.mutex);
 
-    if index == current_start {
-        queue_item := queue.entries[index];
-        queue_item.callback(thread_index, queue_item.data);
-        atomic_increment(&queue.completed);
-    }
+    queue_item.callback(thread_index, queue_item.data);
+    atomic_increment(&queue.completed);
 
     return false;
 }

@@ -330,7 +330,7 @@ reset_temp_buffer() #inline {
 }
 
 bool is_small_allocation(void* pointer) {
-    if cast(u64, pointer) < cast(u64, small_arena.data) || cast(u64, pointer) > small_arena.data_end {
+    if cast(u64, pointer) < cast(u64, small_arena.data) || cast(u64, pointer) >= small_arena.data_end {
         return false;
     }
 
