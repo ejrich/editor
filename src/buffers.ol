@@ -1135,7 +1135,7 @@ u32 copy_line_into_buffer(u8* buffer, BufferLine* line, u32 index, u32 start = 0
         end = line.length - 1;
     }
 
-    if start < 0 || end < 0 return 0;
+    if end < 0 || start > end return index;
 
     if end < line_buffer_length {
         copy_length := end - start + 1;

@@ -163,7 +163,7 @@ update_insert_mode_change(Buffer* buffer, u32 line_number, bool merging = false)
 
                 memory_copy(new_value.data, pending_changes.old.value.data, pending_changes.old.value.length);
                 new_value[pending_changes.old.value.length] = '\n';
-                memory_copy(new_value.data + pending_changes.old.value.length + 1, line.data.data, line.length);
+                copy_line_into_buffer(new_value.data, line, pending_changes.old.value.length + 1);
 
                 free_allocation(pending_changes.old.value.data);
                 pending_changes.old.end_line++;
@@ -359,8 +359,9 @@ apply_change(BufferWindow* buffer_window, Buffer* buffer, ChangeValue change_fro
     value_lines := split_string(change_to.value);
 
     if change_from.start_line < 0 {
+        above := change_to.start_line < buffer.line_count;
         line := get_buffer_line(buffer, change_to.start_line);
-        line = add_new_line(buffer_window, buffer, line, true, false);
+        line = add_new_line(buffer_window, buffer, line, above, false);
 
         paste_lines(buffer_window, buffer, line, value_lines, 1);
     }
@@ -374,13 +375,11 @@ apply_change(BufferWindow* buffer_window, Buffer* buffer, ChangeValue change_fro
 
             if change_from.end_line <= change_to.end_line {
                 // Modify existing lines
-                line_index := 0;
                 overwrite_count := change_from.end_line - change_from.start_line + 1;
                 line = overwrite_lines(buffer_window, buffer, line, overwrite_count, value_lines);
 
                 // Insert additional lines if necessary
                 if change_from.end_line < change_to.end_line {
-                    line = line.previous;
                     each i in change_to.end_line - change_from.end_line {
                         line = add_new_line(buffer_window, buffer, line, false, false);
                         value_line := value_lines[i + overwrite_count];
@@ -390,8 +389,6 @@ apply_change(BufferWindow* buffer_window, Buffer* buffer, ChangeValue change_fro
             }
             else {
                 line = overwrite_lines(buffer_window, buffer, line, change_to.end_line - change_to.start_line + 1, value_lines);
-
-                line = line.previous;
                 delete_lines_in_range(buffer, line, change_from.end_line - change_to.end_line);
             }
         }
@@ -409,11 +406,13 @@ BufferLine* overwrite_lines(BufferWindow* buffer_window, Buffer* buffer, BufferL
         value_line := value_lines[i];
         add_text_to_line(buffer_window, line, value_line, clear = true);
 
-        if line.next {
-            line = line.next;
-        }
-        else {
-            line = add_new_line(buffer_window, buffer, line, false, false);
+        if i < count - 1 {
+            if line.next {
+                line = line.next;
+            }
+            else {
+                line = add_new_line(buffer_window, buffer, line, false, false);
+            }
         }
     }
 
