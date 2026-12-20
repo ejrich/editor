@@ -382,6 +382,9 @@ draw_buffer_window(Workspace* workspace, BufferWindow* window, float x, bool sel
 // Opening buffers with files
 BufferWindow* open_file_buffer(string path, bool allocate_path, bool reload = false) {
     workspace := get_workspace();
+    semaphore_wait(&workspace.buffers_mutex);
+    defer semaphore_release(&workspace.buffers_mutex);
+
     buffer_index := get_or_open_file_buffer(workspace, path, path, allocate_path, reload);
     if buffer_index < 0 return null;
 

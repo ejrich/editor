@@ -74,8 +74,9 @@ void* allocate(u64 size) {
         block := arena.first_block;
         retry := false;
         while block {
-            while true
-                if !block.locked break;
+            while block.locked {
+                if !verify_checksum(block) break;
+            }
 
             next := block.next;
             if !verify_checksum(block) {
@@ -241,29 +242,31 @@ BufferLine* allocate_line(BufferLine* parent = null, BufferLine* previous = null
 
         tries := 0;
         max_tries := 10; #const
-        while line_arena.first_available < lines_to_allocate && tries++ < max_tries {
-            line: BufferLine* = line_arena.data + (line_arena.first_available * line_memory_size);
+        while tries++ < max_tries {
+            first_available := line_arena.first_available;
+            if first_available >= lines_to_allocate break;
+
+            line: BufferLine* = line_arena.data + (first_available * line_memory_size);
             if !line.allocated && !compare_exchange(&line.allocated, true, false) {
                 line.length = 0;
 
                 available_line := false;
-                original_first_available := line_arena.first_available;
-                each j in line_arena.first_available + 1..lines_to_allocate - 1 {
+                each j in first_available + 1..lines_to_allocate - 1 {
                     target_line: BufferLine* = line_arena.data + (j * line_memory_size);
-                    if line_arena.first_available < original_first_available {
+                    if line_arena.first_available < first_available {
                         available_line = true;
                         break;
                     }
                     else if !target_line.allocated {
                         available_line = true;
-                        if line_arena.first_available == original_first_available || j < line_arena.first_available {
+                        if line_arena.first_available == first_available || j < line_arena.first_available {
                             line_arena.first_available = j;
                         }
                         break;
                     }
                 }
 
-                if !available_line && line_arena.first_available != original_first_available {
+                if !available_line && line_arena.first_available == first_available {
                     line_arena.first_available = lines_to_allocate;
                 }
 

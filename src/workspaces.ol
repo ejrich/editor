@@ -163,13 +163,16 @@ CloseWorkspaceResult close_current_workspace(bool change_to_next_active, bool fo
     workspace.directory = empty_string;
     workspace.title = empty_string;
 
+    semaphore_wait(&workspace.buffers_mutex);
     each buffer in workspace.buffers {
         free_buffer(&buffer, false, true);
     }
     if workspace.buffers.length {
         workspace.buffers.length = 0;
         free_allocation(workspace.buffers.data);
+        workspace.buffers.data = null;
     }
+    semaphore_release(&workspace.buffers_mutex);
 
     close_editor_window(&workspace.left_window, true);
     close_editor_window(&workspace.right_window, false);
@@ -183,6 +186,7 @@ CloseWorkspaceResult close_current_workspace(bool change_to_next_active, bool fo
 
         workspace.sub_directories.length = 0;
         free_allocation(workspace.sub_directories.data);
+        workspace.sub_directories.data = null;
     }
 
     workspace.current_window = SelectedWindow.Left;

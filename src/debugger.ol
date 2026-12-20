@@ -442,21 +442,30 @@ bool handle_debugger_press(PressState state, KeyCode code, ModCode mod, string c
                 value := get_edit_string();
 
                 if value.length {
-                    variable := &workspace.debugger_data.local_variables.array[workspace.debugger_data.editing_index];
-
-                    command := temp_string("expr ", variable.name, " = ", value, "\n");
-                    workspace.debugger_data.parse_status = DebuggerParseStatus.SetValue;
-                    workspace.debugger_data.wait_for_full_output = true;
-                    send_command_to_debugger(workspace, command);
-
-                    while workspace.debugger_data.parse_status != DebuggerParseStatus.None {}
-                    if workspace.debugger_data.set_variable_error {
-                        workspace.debugger_data.set_variable_error = false;
+                    variable_name: string;
+                    semaphore_wait(&workspace.debugger_data.data_mutex);
+                    if workspace.debugger_data.editing_index < workspace.debugger_data.local_variables.length {
+                        variable_name = copy_string(workspace.debugger_data.local_variables.array[workspace.debugger_data.editing_index].name);
                     }
-                    else {
-                        workspace.debugger_data.parse_status = DebuggerParseStatus.Variables;
+                    semaphore_release(&workspace.debugger_data.data_mutex);
+
+                    if variable_name.length {
+                        defer free_allocation(variable_name.data);
+
+                        command := temp_string("expr ", variable_name, " = ", value, "\n");
+                        workspace.debugger_data.parse_status = DebuggerParseStatus.SetValue;
                         workspace.debugger_data.wait_for_full_output = true;
-                        send_command_to_debugger(workspace, "frame variable -A -D 1000\n");
+                        send_command_to_debugger(workspace, command);
+
+                        while workspace.debugger_data.parse_status != DebuggerParseStatus.None {}
+                        if workspace.debugger_data.set_variable_error {
+                            workspace.debugger_data.set_variable_error = false;
+                        }
+                        else {
+                            workspace.debugger_data.parse_status = DebuggerParseStatus.Variables;
+                            workspace.debugger_data.wait_for_full_output = true;
+                            send_command_to_debugger(workspace, "frame variable -A -D 1000\n");
+                        }
                     }
                 }
 
@@ -466,6 +475,7 @@ bool handle_debugger_press(PressState state, KeyCode code, ModCode mod, string c
                 edit_cursor = 0;
                 edit_length = 0;
 
+                semaphore_wait(&workspace.debugger_data.data_mutex);
                 line_index := 0;
                 if workspace.debugger_data.view == DebuggerView.Locals {
                     each i in workspace.debugger_data.local_variables.length {
@@ -507,6 +517,7 @@ bool handle_debugger_press(PressState state, KeyCode code, ModCode mod, string c
                         workspace.debugger_data.editing_watch = true;
                     }
                 }
+                semaphore_release(&workspace.debugger_data.data_mutex);
             }
 
             return true;
@@ -828,7 +839,7 @@ toggle_breakpoint() {
 
 step_over() {
     workspace := get_workspace();
-    if !workspace.debugger_data.running || workspace.debugger_data.command_executing return;
+    if !workspace.debugger_data.running || workspace.debugger_data.command_executing || workspace.debugger_data.parse_status != DebuggerParseStatus.None return;
 
     send_command_to_debugger(workspace, "n\n");
     workspace.debugger_data.command_executing = true;
@@ -836,7 +847,7 @@ step_over() {
 
 step_in() {
     workspace := get_workspace();
-    if !workspace.debugger_data.running || workspace.debugger_data.command_executing return;
+    if !workspace.debugger_data.running || workspace.debugger_data.command_executing || workspace.debugger_data.parse_status != DebuggerParseStatus.None return;
 
     send_command_to_debugger(workspace, "s\n");
     workspace.debugger_data.command_executing = true;
@@ -844,7 +855,7 @@ step_in() {
 
 step_out() {
     workspace := get_workspace();
-    if !workspace.debugger_data.running || workspace.debugger_data.command_executing return;
+    if !workspace.debugger_data.running || workspace.debugger_data.command_executing || workspace.debugger_data.parse_status != DebuggerParseStatus.None return;
 
     send_command_to_debugger(workspace, "finish\n");
     workspace.debugger_data.command_executing = true;
@@ -881,6 +892,9 @@ skip_to() {
 #private
 
 adjust_view_index(Workspace* workspace, int change = 0) {
+    semaphore_wait(&workspace.debugger_data.data_mutex);
+    defer semaphore_release(&workspace.debugger_data.data_mutex);
+
     available_lines := global_font_config.bottom_window_max_lines;
 
     new_index := workspace.debugger_data.view_index + change;
@@ -942,11 +956,13 @@ adjust_view_index(Workspace* workspace, int change = 0) {
 }
 
 delete_watch_at_current_index(Workspace* workspace) {
+    target_index := -1;
+    semaphore_wait(&workspace.debugger_data.data_mutex);
     line_index := 0;
     each i in workspace.debugger_data.watches.length {
         watch := &workspace.debugger_data.watches.array[i];
         if line_index == workspace.debugger_data.view_index {
-            delete_watch(workspace, i);
+            target_index = i;
             break;
         }
         else if line_index > workspace.debugger_data.view_index {
@@ -954,6 +970,11 @@ delete_watch_at_current_index(Workspace* workspace) {
         }
 
         line_index += get_debug_value_lines(&watch.value);
+    }
+    semaphore_release(&workspace.debugger_data.data_mutex);
+
+    if target_index >= 0 {
+        delete_watch(workspace, target_index);
     }
 }
 
@@ -1394,7 +1415,7 @@ start_debugger_command(Workspace* workspace) {
 }
 
 continue_debugger(Workspace* workspace) {
-    if !workspace.debugger_data.command_executing {
+    if !workspace.debugger_data.command_executing && workspace.debugger_data.parse_status == DebuggerParseStatus.None {
         send_command_to_debugger(workspace, "c\n");
         workspace.debugger_data.command_executing = true;
     }
@@ -1414,19 +1435,29 @@ send_command_to_debugger(Workspace* workspace, string command) {
 
 bool parse_debugger_output(Workspace* workspace, string text) {
     if workspace.debugger_data.parse_status == DebuggerParseStatus.None {
-        clear_start_of_line(&text);
-
-        source_info_start := "Lines found in module "; #const
-        if starts_with(text, source_info_start) {
-            // Execution is paused, start parsing the program state
-            workspace.debugger_data.command_executing = false;
-            workspace.debugger_data.parse_status = DebuggerParseStatus.Source;
-        }
-        else {
+        while text.length > 0 {
+            clear_start_of_line(&text);
             clear_lldb_from_line(&text);
 
-            process := "Process "; #const
-            if starts_with(text, process) {
+            source_info_start := "Lines found in module "; #const
+            if starts_with(text, source_info_start) {
+                // Execution is paused, start parsing the program state
+                workspace.debugger_data.command_executing = false;
+                workspace.debugger_data.parse_status = DebuggerParseStatus.Source;
+                break;
+            }
+            else if starts_with(text, "* thread #") {
+                workspace.debugger_data.command_executing = false;
+                workspace.debugger_data.parse_status = DebuggerParseStatus.StackTrace;
+                break;
+            }
+            else if starts_with(text, "General Purpose Registers:") {
+                workspace.debugger_data.command_executing = false;
+                workspace.debugger_data.parse_status = DebuggerParseStatus.Registers;
+                break;
+            }
+            else if starts_with(text, "Process ") {
+                process := "Process "; #const
                 i := process.length;
                 parsing_pid := true;
                 parsing_status := false;
@@ -1444,16 +1475,6 @@ bool parse_debugger_output(Workspace* workspace, string text) {
                     else if parsing_status {
                         status: string = { length = text.length - i; data = text.data + i; }
                         if starts_with(status, "stopped") {
-                            workspace.debugger_data.command_executing = false;
-                            if !workspace.debugger_data.skip_next_stop {
-                                #if os == OS.Windows {
-                                    workspace.debugger_data.parse_status = DebuggerParseStatus.Variables;
-                                    workspace.debugger_data.wait_for_full_output = true;
-                                    send_command_to_debugger(workspace, "frame variable -A -D 1000\n");
-                                }
-                            }
-
-                            workspace.debugger_data.skip_next_stop = false;
                             return true;
                         }
                         else if starts_with(status, "exited") {
@@ -1466,10 +1487,18 @@ bool parse_debugger_output(Workspace* workspace, string text) {
 
                     i++;
                 }
-            }
 
-            return false;
+                return false;
+            }
+            else if string_contains(text, "Lines found in module ") {
+                move_to_next_line(&text);
+            }
+            else {
+                return false;
+            }
         }
+
+        if text.length == 0 return false;
     }
 
     switch workspace.debugger_data.parse_status {
@@ -1483,10 +1512,10 @@ bool parse_debugger_output(Workspace* workspace, string text) {
         }
     }
 
-    if text.length == 0 return true;
+    if text.length == 0 && workspace.debugger_data.parse_status != DebuggerParseStatus.Variables && workspace.debugger_data.parse_status != DebuggerParseStatus.SetValue return true;
 
+    remainder: string;
     semaphore_wait(&workspace.debugger_data.data_mutex);
-    defer semaphore_release(&workspace.debugger_data.data_mutex);
 
     switch workspace.debugger_data.parse_status {
         case DebuggerParseStatus.Source; {
@@ -1496,17 +1525,47 @@ bool parse_debugger_output(Workspace* workspace, string text) {
 
             move_to_next_line(&text);
             text_parts := split_string(text, ' ');
-            if text_parts.length >= 2 && starts_with(text_parts[1], workspace.directory) {
+            if text_parts.length >= 2 {
                 location := text_parts[1];
-                if workspace.directory.length < location.length {
+                each k in location.length {
+                    if location[k] == '\n' || location[k] == '\r' {
+                        location.length = k;
+                        break;
+                    }
+                }
+                trim_whitespace_from_end(&location);
+                if starts_with(location, workspace.directory) && workspace.directory.length < location.length {
                     location.length -= workspace.directory.length + 1;
                     location.data += workspace.directory.length + 1;
                 }
 
-                location_parts := split_string(location, ':');
-                if location_parts.length >= 2 {
-                    file := location_parts[0];
-                    line_number := location_parts[1];
+                colon_1 := -1;
+                colon_2 := -1;
+                j := location.length - 1;
+                while j >= 0 {
+                    if location[j] == ':' {
+                        if colon_1 < 0 {
+                            colon_1 = j;
+                        }
+                        else {
+                            colon_2 = j;
+                            break;
+                        }
+                    }
+                    else if location[j] == '\\' || location[j] == '/' {
+                        break;
+                    }
+                    j--;
+                }
+
+                file_end := colon_2;
+                if file_end < 0 file_end = colon_1;
+                if file_end > 0 {
+                    file: string = { length = file_end; data = location.data; }
+                    line_start := file_end + 1;
+                    line_end := location.length;
+                    if colon_2 >= 0 line_end = colon_1;
+                    line_number: string = { length = line_end - line_start; data = location.data + line_start; }
 
                     each i in file.length {
                         if file[i] == '\\' {
@@ -1537,17 +1596,29 @@ bool parse_debugger_output(Workspace* workspace, string text) {
                     workspace.debugger_data.paused_line = line;
 
                     buffer_window: BufferWindow*;
+                    semaphore_wait(&workspace.buffers_mutex);
                     if file_found {
                         buffer_window = open_buffer_index(workspace, workspace.debugger_data.paused_file_index);
                     }
                     else {
-                        buffer_window = open_file_buffer(file, true);
-                        workspace.debugger_data.paused_file_index = workspace.buffers.length - 1;
+                        buffer_index := get_or_open_file_buffer(workspace, file, file, true, false, true);
+                        if buffer_index >= 0 {
+                            buffer_window = open_buffer_index(workspace, buffer_index);
+                            workspace.debugger_data.paused_file_index = buffer_index;
+                        }
                     }
 
-                    buffer_window.line = line - 1;
-                    adjust_start_line(buffer_window);
+                    if buffer_window != null {
+                        buffer_window.line = line - 1;
+                        adjust_start_line(buffer_window);
+                    }
+                    semaphore_release(&workspace.buffers_mutex);
                 }
+            }
+
+            move_to_next_line(&text);
+            if text.length > 0 {
+                remainder = text;
             }
 
             workspace.debugger_data.parse_status = DebuggerParseStatus.StackTrace;
@@ -1576,7 +1647,13 @@ bool parse_debugger_output(Workspace* workspace, string text) {
 
             lines := split_string(text);
             each line in lines {
-                if line.length > 2 {
+                if starts_with(line, "(lldb) General Purpose Registers:") || starts_with(line, "General Purpose Registers:") {
+                    offset := cast(u64, line.data) - cast(u64, text.data);
+                    remainder = { length = text.length - offset; data = line.data; }
+                    break;
+                }
+
+                if line.length > 11 && starts_with(line, "  ") {
                     frame: StackFrame = { active = line[2] == '*'; }
 
                     line_start := "    frame #"; #const
@@ -1691,7 +1768,13 @@ bool parse_debugger_output(Workspace* workspace, string text) {
             index := 0;
             lines := split_string(text);
             each line in lines {
-                if line.length {
+                if starts_with(line, "(lldb) Process ") || starts_with(line, "Process ") {
+                    offset := cast(u64, line.data) - cast(u64, text.data);
+                    remainder = { length = text.length - offset; data = line.data; }
+                    break;
+                }
+
+                if line.length > 0 && string_contains(line, " = ") {
                     register: Register*;
                     i := 0;
                     if initial {
@@ -1809,7 +1892,15 @@ bool parse_debugger_output(Workspace* workspace, string text) {
             workspace.debugger_data.threads.length = 0;
             lines := split_string(text);
             each line in lines {
-                if line.length {
+                #if os == OS.Linux {
+                    if line.length > 0 && line[0] == '(' && !starts_with(line, "(lldb)") {
+                        offset := cast(u64, line.data) - cast(u64, text.data);
+                        remainder = { length = text.length - offset; data = line.data; }
+                        break;
+                    }
+                }
+
+                if line.length > 0 && string_contains(line, ": tid = ") {
                     thread: Thread = { active = line[0] == '*'; }
 
                     line_start := "  thread #"; #const
@@ -1831,6 +1922,7 @@ bool parse_debugger_output(Workspace* workspace, string text) {
                     while i < line.length {
                         char := line[i++];
                         if first {
+                            first = false;
                             if char == '0' {
                                 base = 16;
                                 i++;
@@ -1865,7 +1957,15 @@ bool parse_debugger_output(Workspace* workspace, string text) {
             }
 
             #if os == OS.Windows {
-                workspace.debugger_data.parse_status = DebuggerParseStatus.None;
+                if !workspace.debugger_data.skip_next_stop {
+                    workspace.debugger_data.parse_status = DebuggerParseStatus.Variables;
+                    workspace.debugger_data.wait_for_full_output = true;
+                    send_command_to_debugger(workspace, "frame variable -A -D 1000\n");
+                }
+                else {
+                    workspace.debugger_data.parse_status = DebuggerParseStatus.None;
+                }
+                workspace.debugger_data.skip_next_stop = false;
             }
             #if os == OS.Linux {
                 workspace.debugger_data.parse_status = DebuggerParseStatus.Variables;
@@ -1892,20 +1992,43 @@ bool parse_debugger_output(Workspace* workspace, string text) {
 
             parsing_type := true;
             parsing_name, parsing_value, parse_value_to_eol, in_string, escape, reset := false;
-            struct_depth := 0;
+            struct_depth, paren_depth := 0;
             variable: LocalVariable;
             i := 0;
             while i < text.length {
                 char := text[i++];
                 if parsing_type {
-                    if char == '(' {
+                    if paren_depth == 0 {
+                        if char == '\r' || char == '\n' {
+                            continue;
+                        }
+
+                        line_slice: string = { length = text.length - (i - 1); data = text.data + i - 1; }
+                        if char != '(' || starts_with(line_slice, "(lldb)") {
+                            while i < text.length && text[i] != '\n' {
+                                i++;
+                            }
+                            continue;
+                        }
+
                         variable.type.data = text.data + i;
+                        paren_depth = 1;
+                    }
+                    else if char == '(' {
+                        variable.type.length++;
+                        paren_depth++;
                     }
                     else if char == ')' {
-                        parsing_type = false;
-                        parsing_name = true;
+                        paren_depth--;
+                        if paren_depth == 0 {
+                            parsing_type = false;
+                            parsing_name = true;
+                        }
+                        else {
+                            variable.type.length++;
+                        }
                     }
-                    else if variable.type.data {
+                    else {
                         variable.type.length++;
                     }
                 }
@@ -1915,11 +2038,11 @@ bool parse_debugger_output(Workspace* workspace, string text) {
                             parsing_name = false;
                             parsing_value = true;
                         }
-                        else {
-                            variable.name.data = text.data + i;
-                        }
                     }
                     else {
+                        if variable.name.data == null {
+                            variable.name.data = text.data + i - 1;
+                        }
                         variable.name.length++;
                     }
                 }
@@ -1938,6 +2061,7 @@ bool parse_debugger_output(Workspace* workspace, string text) {
                 }
             }
 
+            workspace.debugger_data.command_executing = false;
             workspace.debugger_data.parse_status = DebuggerParseStatus.None;
             if workspace.debugger_data.watches.length > 0 {
                 trigger_load_watches(workspace);
@@ -1963,6 +2087,7 @@ bool parse_debugger_output(Workspace* workspace, string text) {
             if workspace.debugger_data.evaluating_watch {
                 if workspace.debugger_data.watch_index >= workspace.debugger_data.watches.length {
                     workspace.debugger_data.parse_status = DebuggerParseStatus.None;
+                    semaphore_release(&workspace.debugger_data.data_mutex);
                     return true;
                 }
                 watch = &workspace.debugger_data.watches.array[workspace.debugger_data.watch_index];
@@ -2065,8 +2190,15 @@ bool parse_debugger_output(Workspace* workspace, string text) {
                 set_variable_error = starts_with(text, "error:");
                 parse_status = DebuggerParseStatus.None;
             }
+            semaphore_release(&workspace.debugger_data.data_mutex);
             return false;
         }
+    }
+
+    semaphore_release(&workspace.debugger_data.data_mutex);
+
+    if remainder.length > 0 {
+        parse_debugger_output(workspace, remainder);
     }
 
     trigger_window_update();

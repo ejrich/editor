@@ -662,9 +662,11 @@ cleanup_files() {
     }
 
     file_entries.length = 0;
+    semaphore_wait(&allocate_search_result_mutex);
     each results_string in search_results_strings {
         results_string.cursor = 0;
     }
+    semaphore_release(&allocate_search_result_mutex);
 }
 
 open_file_to_buffer(int key) {
@@ -746,11 +748,16 @@ get_file_at_line(int thread, JobData data) {
 change_search_filter(string filter) {
     cancel_current_search();
 
+    semaphore_wait(&search_result_mutex);
     search_results.length = 0;
+    semaphore_release(&search_result_mutex);
+
     displayed_search_results.length = 0;
+    semaphore_wait(&allocate_search_result_mutex);
     each results_string in search_results_strings {
         results_string.cursor = 0;
     }
+    semaphore_release(&allocate_search_result_mutex);
 
     if !string_is_empty(filter) {
         data: JobData;
