@@ -438,62 +438,60 @@ load_files(int thread, JobData data) {
     file_entries.length = 0;
 
     workspace := get_workspace();
-    load_directory(workspace, workspace.directory, empty_string, null, &workspace.sub_directories);
+    load_directory(workspace, workspace.directory, null, &workspace.sub_directories);
 
     if cancel_loading_files return;
 
     files_loaded_pending = true;
 }
 
-load_directory(Workspace* workspace, string path, string display_path, Directory* parent_directory, Array<Directory*>* sub_directories) {
-    load_sub_directories := load_directory_files(workspace, path, display_path, false, parent_directory, sub_directories);
-    if load_sub_directories {
-        load_directory_files(workspace, path, display_path, true, parent_directory, sub_directories);
-    }
-
-    trigger_window_update();
-}
-
-bool load_directory_files(Workspace* workspace, string path, string display_path, bool load_sub_directories, Directory* parent_directory, Array<Directory*>* sub_directories) {
-    found_sub_directory := false;
+load_directory(Workspace* workspace, string path, Directory* parent_directory, Array<Directory*>* sub_directories) {
     iterator: DirectoryIterator;
-
     if !start_directory_search(&iterator, path) {
-        return false;
+        return;
     }
+
+    pending_dirs: Array<Directory*>;
+    pending_dirs.data = null;
+    defer if pending_dirs.length free_allocation(pending_dirs.data);
 
     name: string;
     is_directory: bool;
+    max_name_length: u64 = 0;
 
     while !cancel_loading_files && get_next_directory_entry(&iterator, &name, &is_directory) {
         if is_directory {
             if ignore_directory(name, workspace) continue;
-
-            if load_sub_directories {
-                sub_path := temp_string(path, "/", name);
-                sub_display_path := name;
-                if !string_is_empty(display_path) {
-                    sub_display_path = temp_string(display_path, "/", name);
-                }
-                sub_directory := get_or_create_directory(name, parent_directory, sub_directories);
-                load_directory(workspace, sub_path, sub_display_path, sub_directory, &sub_directory.sub_directories);
+            sub_directory := get_or_create_directory(name, parent_directory, sub_directories);
+            if sub_directory.name.length > max_name_length {
+                max_name_length = sub_directory.name.length;
             }
-            else {
-                found_sub_directory = true;
-            }
+            array_insert(&pending_dirs, sub_directory, allocate, reallocate);
         }
-        else if !ignore_file(name, workspace) && !load_sub_directories {
-            file_path := name;
-            if !string_is_empty(display_path) {
-                file_path = temp_string(display_path, "/", name);
-            }
-
+        else if !ignore_file(name, workspace) {
             add_file_entry(name, parent_directory);
         }
     }
 
     finish_directory_search(&iterator);
-    return found_sub_directory;
+    trigger_window_update();
+
+    if pending_dirs.length {
+        sub_path_buf: Array<u8>[path.length + 1 + max_name_length + 1];
+        memory_copy(sub_path_buf.data, path.data, path.length);
+        sub_path_buf[path.length] = '/';
+
+        each sub_directory in pending_dirs {
+            if cancel_loading_files break;
+
+            sub_path_length := path.length + 1 + sub_directory.name.length;
+            memory_copy(sub_path_buf.data + path.length + 1, sub_directory.name.data, sub_directory.name.length);
+            sub_path_buf[sub_path_length] = 0;
+
+            sub_path: string = { length = sub_path_length; data = sub_path_buf.data; }
+            load_directory(workspace, sub_path, sub_directory, &sub_directory.sub_directories);
+        }
+    }
 }
 
 directories_to_ignore: Array<string> = [".", "..", "bin", "obj", ".git"]
@@ -613,17 +611,40 @@ apply_file_filter(string filter) {
         }
     }
     else {
+        lower_filter_buf: Array<u8>[filter.length];
+        each i in filter.length {
+            lower_filter_buf[i] = to_lowercase(filter[i]);
+        }
+        lower_filter: string = { length = filter.length; data = lower_filter_buf.data; }
+
         each file in file_entries {
-            if file_path_contains(file.name, file.directory, filter) {
+            if file_path_contains_lower(file.name, file.directory, lower_filter) {
                 filtered_file_entries[filtered_file_entries.length++] = file;
             }
         }
     }
 }
 
-bool file_path_contains(string file, Directory* directory, string filter) {
+bool file_path_contains_lower(string file, Directory* directory, string lower_filter) {
     file_path := get_full_path(file, directory);
-    return string_contains(file_path, filter, false);
+    if lower_filter.length > file_path.length return false;
+
+    first := lower_filter[0];
+    limit := file_path.length - lower_filter.length + 1;
+    each i in limit {
+        if to_lowercase(file_path[i]) == first {
+            matched := true;
+            each j in 1..lower_filter.length - 1 {
+                if to_lowercase(file_path[i + j]) != lower_filter[j] {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched return true;
+        }
+    }
+
+    return false;
 }
 
 draw_file_entry(ListEntry entry, float x, float y, u32 max_chars_per_line) {
@@ -685,7 +706,7 @@ filtered_file_entries: Array<ListEntry>;
 
 file_entries_allocated := 0;
 filtered_file_entries_allocated := 0;
-file_entries_block_size := 50; #const
+file_entries_initial_size := 256; #const
 
 // Search functions
 Array<ListEntry> get_search_results() {
@@ -847,7 +868,7 @@ search_results_cache_string_pointer: void*;
 
 search_results_allocated := 0;
 displayed_search_results_allocated := 0;
-search_results_block_size := 100; #const
+search_results_initial_size := 256; #const
 max_search_results := 5000; #const
 
 running_search := false;
@@ -858,8 +879,8 @@ search_text_in_files(int thread, JobData data) {
 
     defer {
         free_allocation(data.string.data);
-        running_search = false;
         cancel_search = false;
+        running_search = false;
     }
 
     if cancel_search return;
@@ -948,46 +969,53 @@ search_text_in_files(int thread, JobData data) {
 }
 
 search_directory(Workspace* workspace, string path, Directory* parent_directory, Array<Directory*>* sub_directories) {
-    search_sub_directories := search_directory_files(workspace, path, false, parent_directory, sub_directories);
-    if search_sub_directories {
-        search_directory_files(workspace, path, true, parent_directory, sub_directories);
-    }
-}
-
-bool search_directory_files(Workspace* workspace, string path, bool search_sub_directories, Directory* parent_directory, Array<Directory*>* sub_directories) {
-    defer trigger_window_update();
-
-    found_sub_directory := false;
     iterator: DirectoryIterator;
-
     if !start_directory_search(&iterator, path) {
-        return false;
+        return;
     }
+
+    pending_dirs: Array<Directory*>;
+    pending_dirs.data = null;
+    defer if pending_dirs.length free_allocation(pending_dirs.data);
 
     name: string;
     is_directory: bool;
+    max_name_length: u64 = 0;
 
-    while get_next_directory_entry(&iterator, &name, &is_directory) {
+    while !cancel_search && get_next_directory_entry(&iterator, &name, &is_directory) {
         if is_directory {
             if ignore_directory(name, workspace) continue;
-
-            if search_sub_directories {
-                sub_path := temp_string(path, "/", name);
-                sub_directory := get_or_create_directory(name, parent_directory, sub_directories);
-                search_directory(workspace, sub_path, sub_directory, &sub_directory.sub_directories);
+            sub_directory := get_or_create_directory(name, parent_directory, sub_directories);
+            if sub_directory.name.length > max_name_length {
+                max_name_length = sub_directory.name.length;
             }
-            else {
-                found_sub_directory = true;
-            }
+            array_insert(&pending_dirs, sub_directory, allocate, reallocate);
         }
-        else if !ignore_file(name, workspace) && !search_sub_directories {
+        else if !ignore_file(name, workspace) {
             atomic_increment(&searches_in_progress);
             search_file(name, parent_directory);
         }
     }
 
     finish_directory_search(&iterator);
-    return found_sub_directory;
+    trigger_window_update();
+
+    if pending_dirs.length {
+        sub_path_buf: Array<u8>[path.length + 1 + max_name_length + 1];
+        memory_copy(sub_path_buf.data, path.data, path.length);
+        sub_path_buf[path.length] = '/';
+
+        each sub_directory in pending_dirs {
+            if cancel_search break;
+
+            sub_path_length := path.length + 1 + sub_directory.name.length;
+            memory_copy(sub_path_buf.data + path.length + 1, sub_directory.name.data, sub_directory.name.length);
+            sub_path_buf[sub_path_length] = 0;
+
+            sub_path: string = { length = sub_path_length; data = sub_path_buf.data; }
+            search_directory(workspace, sub_path, sub_directory, &sub_directory.sub_directories);
+        }
+    }
 }
 
 file_types_to_ignore: Array<string> = [".exe", ".pdb", ".dll", ".so", ".a"]
@@ -1034,17 +1062,25 @@ search_file(string file_name, Directory* parent_directory) {
     queue_work(&low_priority_queue, search_file_job, data);
 }
 
+struct LocalSearchMatch {
+    line_number: int;
+    column: int;
+    line: string;
+}
+
 search_file_job(int thread, JobData data) {
     defer atomic_decrement(&searches_in_progress);
 
-    if search_results.length == max_search_results return;
+    if cancel_search || search_results.length >= max_search_results return;
 
     file_name := data.multiple.value1;
     parent_directory: Directory* = data.multiple.value2;
 
     path := get_full_path(file_name, parent_directory);
     success, file_handle := open_file(path);
-    if !success || is_file_binary(file_handle) {
+    if !success return;
+
+    if is_file_binary(file_handle) {
         close_file(file_handle);
         return;
     }
@@ -1054,86 +1090,120 @@ search_file_job(int thread, JobData data) {
 
     defer free_allocation(file.data);
 
+    stack_matches: Array<LocalSearchMatch>[64];
+    local_matches := stack_matches;
+    local_matches_capacity := stack_matches.length;
+    local_matches_heap := false;
+    local_match_count := 0;
+
+    defer if local_matches_heap free_allocation(local_matches.data);
+
+    first_char := search_filter[0];
+    filter_len := search_filter.length;
+    file_len := file.length;
+    max_line_chars := global_font_config.max_chars_per_line;
+
     line_number, column := 1;
-    skip_until_next_line := false;
-    found_match := false;
-    each i in file.length {
-        if cancel_search break;
+    i: u64 = 0;
+    while i < file_len {
+        if cancel_search || search_results.length >= max_search_results break;
 
         char := file[i];
-        if skip_until_next_line {
-            if char == '\n' {
-                line_number++;
-                column = 1;
-                skip_until_next_line = false;
-            }
-        }
-        else {
-            if char == search_filter[0] {
-                if file.length - i >= search_filter.length {
-                    match := true;
-                    filter_index := 1;
-                    file_index := i + 1;
-                    while filter_index < search_filter.length && file_index < file.length {
-                        test_char := file[file_index];
-                        filter_char := search_filter[filter_index];
-                        if test_char == '\r' {
-                            file_index++;
-                        }
-                        else if test_char != filter_char {
-                            match = false;
-                            break;
-                        }
-                        else {
-                            filter_index++;
-                            file_index++;
-                        }
-                    }
-
-                    if match && filter_index == search_filter.length {
-                        line_start := i - column + 1;
-                        max_length := file.length - line_start;
-                        if max_length > global_font_config.max_chars_per_line {
-                            max_length = global_font_config.max_chars_per_line;
-                        }
-
-                        line: string = { data = file.data + line_start; }
-                        while line.length < max_length {
-                            if line[line.length] == '\n' {
-                                break;
-                            }
-                            line.length++;
-                        }
-
-                        if !found_match {
-                            found_match = true;
-                            semaphore_wait(&search_result_mutex);
-
-                            cache_file: SearchResultCacheFile = {
-                                file = file_name;
-                                directory = parent_directory;
-                            }
-                            array_insert(&pending_search_results_cache, cache_file, allocate, reallocate);
-                        }
-
-                        if !add_search_result(file_name, parent_directory, line_number, column, line) break;
-                        skip_until_next_line = true;
-                    }
+        if char == first_char && file_len - i >= filter_len {
+            match := true;
+            filter_index: u64 = 1;
+            file_index := i + 1;
+            while filter_index < filter_len && file_index < file_len {
+                test_char := file[file_index];
+                filter_char := search_filter[filter_index];
+                if test_char == '\r' {
+                    file_index++;
+                }
+                else if test_char != filter_char {
+                    match = false;
+                    break;
+                }
+                else {
+                    filter_index++;
+                    file_index++;
                 }
             }
 
-            if char == '\n' {
-                line_number++;
-                column = 1;
-            }
-            else {
-                column++;
+            if match && filter_index == filter_len {
+                line_start := i - column + 1;
+                max_length := file_len - line_start;
+                if max_length > max_line_chars {
+                    max_length = max_line_chars;
+                }
+
+                line: string = { data = file.data + line_start; }
+                while line.length < max_length {
+                    if line[line.length] == '\n' {
+                        break;
+                    }
+                    line.length++;
+                }
+
+                if local_match_count == local_matches_capacity {
+                    new_capacity := local_matches_capacity * 2;
+                    new_data: LocalSearchMatch* = allocate(new_capacity * size_of(LocalSearchMatch));
+                    memory_copy(new_data, local_matches.data, local_match_count * size_of(LocalSearchMatch));
+                    if local_matches_heap free_allocation(local_matches.data);
+                    local_matches.data = new_data;
+                    local_matches.length = new_capacity;
+                    local_matches_capacity = new_capacity;
+                    local_matches_heap = true;
+                }
+
+                local_matches[local_match_count++] = {
+                    line_number = line_number;
+                    column = column;
+                    line = line;
+                }
+
+                if local_match_count >= max_search_results break;
+
+                // Skip to the end of the current line
+                while i < file_len && file[i] != '\n' {
+                    i++;
+                }
+                if i < file_len {
+                    line_number++;
+                    column = 1;
+                    i++;
+                }
+                continue;
             }
         }
+
+        if char == '\n' {
+            line_number++;
+            column = 1;
+        }
+        else {
+            column++;
+        }
+        i++;
     }
 
-    if found_match {
+    if local_match_count > 0 && !cancel_search {
+        semaphore_wait(&search_result_mutex);
+
+        if search_results.length < max_search_results {
+            cache_file: SearchResultCacheFile = {
+                file = file_name;
+                directory = parent_directory;
+            }
+            array_insert(&pending_search_results_cache, cache_file, allocate, reallocate);
+
+            each m in local_match_count {
+                match_entry := local_matches[m];
+                if !add_search_result(file_name, parent_directory, match_entry.line_number, match_entry.column, match_entry.line) break;
+            }
+        }
+
         semaphore_release(&search_result_mutex);
+        trigger_window_update();
     }
 }
 
@@ -1142,9 +1212,16 @@ add_file_entry(string name, Directory* parent_directory) {
         old_data := file_entries.data;
         old_size := file_entries_allocated * size_of(ListEntry);
 
-        file_entries_allocated += file_entries_block_size;
+        if file_entries_allocated == 0 {
+            file_entries_allocated = file_entries_initial_size;
+        }
+        else {
+            file_entries_allocated *= 2;
+        }
         new_data := allocate(file_entries_allocated * size_of(ListEntry));
-        memory_copy(new_data, file_entries.data, old_size);
+        if old_size {
+            memory_copy(new_data, file_entries.data, old_size);
+        }
 
         file_entries.data = new_data;
         free_allocation(old_data);
@@ -1162,15 +1239,22 @@ add_file_entry(string name, Directory* parent_directory) {
 }
 
 bool add_search_result(string file, Directory* parent_directory, int line, int column, string line_text) {
-    if search_results.length == max_search_results return false;
+    if search_results.length >= max_search_results return false;
 
     if search_results.length == search_results_allocated {
         old_data := search_results.data;
         old_size := search_results_allocated * size_of(ListEntry);
 
-        search_results_allocated += search_results_block_size;
+        if search_results_allocated == 0 {
+            search_results_allocated = search_results_initial_size;
+        }
+        else {
+            search_results_allocated *= 2;
+        }
         new_data := allocate(search_results_allocated * size_of(ListEntry));
-        memory_copy(new_data, search_results.data, old_size);
+        if old_size {
+            memory_copy(new_data, search_results.data, old_size);
+        }
 
         search_results.data = new_data;
         free_allocation(old_data);

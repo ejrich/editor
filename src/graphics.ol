@@ -328,14 +328,6 @@ init_graphics() {
     ssbo_offset_alignment  = properties.limits.minStorageBufferOffsetAlignment;
     max_push_constant_size = properties.limits.maxPushConstantsSize;
 
-    counts := properties.limits.framebufferColorSampleCounts & properties.limits.framebufferDepthSampleCounts;
-    if counts & VkSampleCountFlagBits.VK_SAMPLE_COUNT_64_BIT      msaa_samples = VkSampleCountFlagBits.VK_SAMPLE_COUNT_64_BIT;
-    else if counts & VkSampleCountFlagBits.VK_SAMPLE_COUNT_32_BIT msaa_samples = VkSampleCountFlagBits.VK_SAMPLE_COUNT_32_BIT;
-    else if counts & VkSampleCountFlagBits.VK_SAMPLE_COUNT_16_BIT msaa_samples = VkSampleCountFlagBits.VK_SAMPLE_COUNT_16_BIT;
-    else if counts & VkSampleCountFlagBits.VK_SAMPLE_COUNT_8_BIT  msaa_samples = VkSampleCountFlagBits.VK_SAMPLE_COUNT_8_BIT;
-    else if counts & VkSampleCountFlagBits.VK_SAMPLE_COUNT_4_BIT  msaa_samples = VkSampleCountFlagBits.VK_SAMPLE_COUNT_4_BIT;
-    else if counts & VkSampleCountFlagBits.VK_SAMPLE_COUNT_2_BIT  msaa_samples = VkSampleCountFlagBits.VK_SAMPLE_COUNT_2_BIT;
-
     // Determine the queues to create
     max_queue_count, queue_family_count, graphics_queue_count, compute_queue_count, transfer_queue_count, used_families: u32;
     vkGetPhysicalDeviceQueueFamilyProperties(physical_device, &queue_family_count, null);
@@ -1448,9 +1440,6 @@ ui_framebuffers: Array<VkFramebuffer*>;
 
 // Render pass data
 ui_render_pass: VkRenderPass*;
-color_image: VkImage*;
-color_image_memory: VkDeviceMemory*;
-color_image_view: VkImageView*;
 depth_image: VkImage*;
 depth_image_memory: VkDeviceMemory*;
 depth_image_view: VkImageView*;
@@ -2030,7 +2019,7 @@ create_swap_chain() {
             stencilLoadOp = VkAttachmentLoadOp.VK_ATTACHMENT_LOAD_OP_DONT_CARE;
             stencilStoreOp = VkAttachmentStoreOp.VK_ATTACHMENT_STORE_OP_DONT_CARE;
             initialLayout = VkImageLayout.VK_IMAGE_LAYOUT_UNDEFINED;
-            finalLayout = VkImageLayout.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            finalLayout = VkImageLayout.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
         }
 
         depth_attachment: VkAttachmentDescription = {
@@ -2044,18 +2033,7 @@ create_swap_chain() {
             finalLayout = VkImageLayout.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         }
 
-        color_attachment_resolve: VkAttachmentDescription = {
-            format = swap_chain_format.format;
-            samples = VkSampleCountFlagBits.VK_SAMPLE_COUNT_1_BIT;
-            loadOp = VkAttachmentLoadOp.VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-            storeOp = VkAttachmentStoreOp.VK_ATTACHMENT_STORE_OP_STORE;
-            stencilLoadOp = VkAttachmentLoadOp.VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-            stencilStoreOp = VkAttachmentStoreOp.VK_ATTACHMENT_STORE_OP_DONT_CARE;
-            initialLayout = VkImageLayout.VK_IMAGE_LAYOUT_UNDEFINED;
-            finalLayout = VkImageLayout.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-        }
-
-        attachments: Array<VkAttachmentDescription> = [color_attachment, depth_attachment, color_attachment_resolve]
+        attachments: Array<VkAttachmentDescription> = [color_attachment, depth_attachment]
 
         color_ref: VkAttachmentReference = {
             attachment = 0;
@@ -2067,36 +2045,7 @@ create_swap_chain() {
             layout = VkImageLayout.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         }
 
-        resolve_ref: VkAttachmentReference = {
-            attachment = 2;
-            layout = VkImageLayout.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        }
-
-        create_render_pass(&ui_render_pass, attachments, &color_ref, &depth_ref, &resolve_ref);
-    }
-
-    // Create color image view
-    color_format := swap_chain_format.format;
-
-    create_image(swap_chain_extent.width, swap_chain_extent.height, color_format, VkImageTiling.VK_IMAGE_TILING_OPTIMAL, VkImageUsageFlagBits.VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT | VkImageUsageFlagBits.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &color_image, &color_image_memory, samples = msaa_samples);
-
-    color_view_create_info: VkImageViewCreateInfo = {
-        image = color_image;
-        viewType = VkImageViewType.VK_IMAGE_VIEW_TYPE_2D;
-        format = color_format;
-        subresourceRange = {
-            aspectMask = VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT;
-            baseMipLevel = 0;
-            levelCount = 1;
-            baseArrayLayer = 0;
-            layerCount = 1;
-        }
-    }
-
-    result = vkCreateImageView(device, &color_view_create_info, &allocator, &color_image_view);
-    if result != VkResult.VK_SUCCESS {
-        log("Unable to create color image view %\n", result);
-        exit_program(1);
+        create_render_pass(&ui_render_pass, attachments, &color_ref, &depth_ref);
     }
 
     // Create depth image view
@@ -2124,11 +2073,10 @@ create_swap_chain() {
     transition_image_layout(depth_image, depth_format, VkImageLayout.VK_IMAGE_LAYOUT_UNDEFINED, VkImageLayout.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 1);
 
     // Create framebuffers
-    color_image_views: Array<VkImageView*> = [color_image_view]
     depth_image_views: Array<VkImageView*> = [depth_image_view]
 
     array_resize(&ui_framebuffers, image_count, allocate, reallocate);
-    create_framebuffers(ui_framebuffers, ui_render_pass, color_image_views, depth_image_views, swap_chain_image_views);
+    create_framebuffers(ui_framebuffers, ui_render_pass, swap_chain_image_views, depth_image_views);
 }
 
 create_render_pass(VkRenderPass** render_pass, Array<VkAttachmentDescription> attachments, VkAttachmentReference* color, VkAttachmentReference* depth, VkAttachmentReference* resolve = null) {
@@ -2426,10 +2374,6 @@ transition_image_layout(VkImage* image, VkFormat format, VkImageLayout old_layou
 }
 
 destroy_swap_chain() {
-    vkDestroyImageView(device, color_image_view, &allocator);
-    vkDestroyImage(device, color_image, &allocator);
-    vkFreeMemory(device, color_image_memory, &allocator);
-
     vkDestroyImageView(device, depth_image_view, &allocator);
     vkDestroyImage(device, depth_image, &allocator);
     vkFreeMemory(device, depth_image_memory, &allocator);

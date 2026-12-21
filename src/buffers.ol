@@ -37,7 +37,7 @@ draw_divider(bool full_height) {
     divider_quad: QuadInstanceData = {
         color = appearance.font_color;
         flags = QuadFlags.Solid;
-        width = 1.0 / settings.window_width;
+        width = 2.0 / settings.window_width;
     }
 
     if full_height {

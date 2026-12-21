@@ -132,7 +132,7 @@ draw_debugger_views(Workspace* workspace) {
         color = appearance.font_color;
         position = { y = global_font_config.bottom_window_divider_y; }
         flags = QuadFlags.Solid;
-        width = 1.0 / settings.window_width;
+        width = 2.0 / settings.window_width;
         height = global_font_config.bottom_window_divider_height;
     }
 
@@ -1045,7 +1045,7 @@ draw_list_line(float y) {
         }
         flags = QuadFlags.Solid;
         width = 1.0;
-        height = 1.0 / settings.window_height;
+        height = 2.0 / settings.window_height;
     }
 
     draw_quad(&line_quad, 1);

@@ -66,13 +66,12 @@ layout(location = 0) out vec4 out_color;
 #define Solid         0x2u
 
 void main() {
-    vec4 texture = texture(tex_sampler, frag_tex_coord);
     switch (frag_flags) {
         case None:
-            out_color = frag_color * texture;
+            out_color = frag_color * texture(tex_sampler, frag_tex_coord);
             break;
         case SingleChannel:
-            out_color = vec4(frag_color.xyz, frag_color.w * texture.r);
+            out_color = vec4(frag_color.xyz, frag_color.w * texture(tex_sampler, frag_tex_coord).r);
             break;
         case Solid:
             out_color = frag_color;
