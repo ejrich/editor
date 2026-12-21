@@ -255,12 +255,14 @@ search_file_for_text(Workspace* workspace, Array<SearchResult>* results, string 
     if existing_buffer {
         line := existing_buffer.lines;
         while results.length < max && line != null {
+            line_cursor := init_line_char_cursor(line);
             each i in line.length {
                 if results.length >= max break;
 
-                char := get_char(line, i);
+                char := get_char_at(&line_cursor, line, i);
                 if char == query[0] {
                     current_line := line;
+                    match_cursor := line_cursor;
                     match := true;
                     query_index := 1;
                     line_index := i + 1;
@@ -270,6 +272,7 @@ search_file_for_text(Workspace* workspace, Array<SearchResult>* results, string 
                         if line_index >= current_line.length {
                             if query_char == '\n' && current_line.next != null {
                                 current_line = current_line.next;
+                                match_cursor = init_line_char_cursor(current_line);
                                 line_index = 0;
                                 query_index++;
                             }
@@ -279,7 +282,7 @@ search_file_for_text(Workspace* workspace, Array<SearchResult>* results, string 
                             }
                         }
                         else {
-                            test_char := get_char(current_line, line_index);
+                            test_char := get_char_at(&match_cursor, current_line, line_index);
                             if test_char != query_char {
                                 match = false;
                                 break;
@@ -558,6 +561,7 @@ Buffer* read_file_into_buffer(string file_path) {
     buffer.line_count = 1;
     buffer.line_count_digits = 1;
     buffer.lines = allocate_line();
+    buffer.last_line = buffer.lines;
     buffer.syntax = get_syntax_for_file(file_path);
 
     if is_file_binary(file) {
@@ -565,7 +569,7 @@ Buffer* read_file_into_buffer(string file_path) {
     }
     else if move_to_start_of_file(file) {
         length: int;
-        buf: CArray<u8>[1000];
+        buf: CArray<u8>[16384];
         while true {
             success, length = read_file_into_buffer(file, &buf, buf.length);
             if !success || length <= 0 break;

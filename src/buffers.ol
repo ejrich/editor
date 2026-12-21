@@ -85,16 +85,16 @@ draw_buffer_window(Workspace* workspace, BufferWindow* window, float x, bool sel
 
     draw_quad(&info_quad, 1);
 
-    buffer: Buffer;
+    buffer: Buffer*;
     current_debugger_line := -1;
     if window.buffer_index >= 0 {
-        buffer = workspace.buffers[window.buffer_index];
+        buffer = &workspace.buffers[window.buffer_index];
         if workspace.debugger_data.running && !workspace.debugger_data.command_executing && workspace.debugger_data.paused_file_index == window.buffer_index {
             current_debugger_line = workspace.debugger_data.paused_line;
         }
     }
     else if window.static_buffer {
-        buffer = *window.static_buffer;
+        buffer = window.static_buffer;
     }
     else {
         return;
@@ -195,14 +195,32 @@ draw_buffer_window(Workspace* workspace, BufferWindow* window, float x, bool sel
         }
 
         // Render the file text
-        render_line_state := init_render_line_state(&buffer);
+        render_line_state := init_render_line_state(buffer);
+        line = get_window_start_line(window, buffer, start_line);
+        line_number = start_line + 1;
+
+        if start_line > 0 {
+            prepare_render_at_line(buffer, &render_line_state, start_line, line);
+            while breakpoint != null && breakpoint.line <= start_line {
+                breakpoint = breakpoint.next;
+            }
+        }
+
         thinking_count := 0;
+        if !workspace.agent_data.display_thinking && line != null {
+            prev := line.previous;
+            while prev != null && (prev.flags & BufferLineFlags.Thinking) == BufferLineFlags.Thinking {
+                thinking_count++;
+                prev = prev.previous;
+            }
+        }
+
         while line != null && available_lines_to_render > 0 {
             if (line.flags & BufferLineFlags.Thinking) == BufferLineFlags.Thinking && !workspace.agent_data.display_thinking {
                 // Don't render thinking when disabled
                 thinking_count++;
             }
-            else if line_number > start_line {
+            else {
                 if thinking_count {
                     thinking_count_x := x + (buffer.line_count_digits  + 1) * global_font_config.quad_advance;
                     render_text(settings.font_size, thinking_count_x, y, appearance.syntax_colors[cast(u8, SyntaxColor.Purple)], vec4(), "% lines of thinking", thinking_count);
@@ -305,10 +323,6 @@ draw_buffer_window(Workspace* workspace, BufferWindow* window, float x, bool sel
                 lines := render_line(&render_line_state, line, x, y, line_number, digits, max_chars, cursor, selected, line_max_x, available_lines_to_render, visual_start, visual_end, has_breakpoint, debug_line);
                 y -= global_font_config.line_height * lines;
                 available_lines_to_render -= lines;
-            }
-            else {
-                thinking_count = 0;
-                evaluate_line_without_rendering(&render_line_state, line, line_number);
             }
 
             line = line.next;
@@ -425,6 +439,7 @@ int get_or_open_file_buffer(Workspace* workspace, string path, string relative_p
             line_count = 1;
             line_count_digits = 1;
             lines = line;
+            last_line = line;
         }
 
         size := file_size(path);
@@ -736,8 +751,12 @@ bool, u32, u32, string save_buffer(Workspace* workspace, Buffer* buffer) {
 
                 if line.previous != null {
                     line.previous.next = null;
+                    buffer.last_line = line.previous;
                     free_line(line);
                     buffer.line_count--;
+                }
+                else {
+                    buffer.last_line = line;
                 }
 
                 while next_line {
@@ -747,6 +766,7 @@ bool, u32, u32, string save_buffer(Workspace* workspace, Buffer* buffer) {
                     buffer.line_count--;
                 }
 
+                mark_buffer_changed(buffer);
                 calculate_line_digits(buffer);
                 break;
             }
@@ -1511,7 +1531,10 @@ BufferLine* add_text_to_end_of_buffer(Buffer* buffer, string value, bool parse_e
                     }
                 }
 
-                if buffer.escape_codes {
+                if buffer.last_escape_code {
+                    buffer.last_escape_code.next = escape_code;
+                }
+                else if buffer.escape_codes {
                     current_escape_code := buffer.escape_codes;
                     while current_escape_code.next {
                         current_escape_code = current_escape_code.next;
@@ -1522,6 +1545,7 @@ BufferLine* add_text_to_end_of_buffer(Buffer* buffer, string value, bool parse_e
                 else {
                     buffer.escape_codes = escape_code;
                 }
+                buffer.last_escape_code = escape_code;
 
                 buffer.escape_code_parse_state.parsing = false;
             }
@@ -1551,7 +1575,6 @@ BufferLine* add_text_to_end_of_buffer(Buffer* buffer, string value, bool parse_e
 
             line = add_new_line(null, buffer, line, false, false);
             line.flags = line_flags;
-            calculate_line_digits(buffer);
 
             text = { length = 0; data = value.data + i + 1; }
         }
@@ -1686,10 +1709,12 @@ u32 add_text_to_line(BufferWindow* buffer_window, BufferLine* line, string text,
     original_length := line.length;
 
     defer {
-        if buffer_window != null &&
-            original_length < line.length &&
-            calculate_rendered_lines(max_chars, original_length) < calculate_rendered_lines(max_chars, line.length) {
-            adjust_start_line(buffer_window);
+        if buffer_window != null {
+            invalidate_syntax_cache(get_buffer_from_window(buffer_window), buffer_window.line);
+            if original_length < line.length &&
+                calculate_rendered_lines(max_chars, original_length) < calculate_rendered_lines(max_chars, line.length) {
+                adjust_start_line(buffer_window);
+            }
         }
     }
 
@@ -1742,16 +1767,68 @@ u32 add_text_to_line(BufferWindow* buffer_window, BufferLine* line, string text,
                 child = child.next;
             }
 
-            // Move the existing line chars to the new position
-            each i in line.length - cursor {
-                char := get_char(line, line.length - 1 - i);
-                set_char(line, line.length + text.length - 1 - i, char);
+            // Move the existing line chars to the new position in O(L) chunk steps
+            remaining := line.length - cursor;
+            if remaining > 0 {
+                src_chunk, src_off := locate_line_chunk(line, line.length - 1);
+                dst_chunk, dst_off := locate_line_chunk(line, new_length - 1);
+                while remaining > 0 {
+                    src_avail: u64 = src_off + 1;
+                    dst_avail: u64 = dst_off + 1;
+                    step := remaining;
+                    if src_avail < step step = src_avail;
+                    if dst_avail < step step = dst_avail;
+
+                    src_start := src_off + 1 - step;
+                    dst_start := dst_off + 1 - step;
+                    if src_chunk == dst_chunk {
+                        each k in step {
+                            dst_chunk.data[dst_off - k] = src_chunk.data[src_off - k];
+                        }
+                    }
+                    else {
+                        memory_copy(dst_chunk.data.data + dst_start, src_chunk.data.data + src_start, step);
+                    }
+
+                    remaining -= step;
+                    if remaining == 0 break;
+
+                    if src_start == 0 {
+                        src_chunk = prev_line_chunk(line, src_chunk);
+                        src_off = line_buffer_length - 1;
+                    }
+                    else {
+                        src_off = cast(u32, src_start - 1);
+                    }
+
+                    if dst_start == 0 {
+                        dst_chunk = prev_line_chunk(line, dst_chunk);
+                        dst_off = line_buffer_length - 1;
+                    }
+                    else {
+                        dst_off = cast(u32, dst_start - 1);
+                    }
+                }
             }
 
-            // Insert the new text
-            each i in text.length {
-                char := text[i];
-                set_char(line, cursor + i, char);
+            // Insert the new text in O(text.length) chunk copies
+            text_remaining := text.length;
+            text_pos: u64 = 0;
+            if text_remaining > 0 {
+                dst_chunk, dst_off := locate_line_chunk(line, cursor);
+                while text_remaining > 0 {
+                    dst_avail: u64 = line_buffer_length - dst_off;
+                    step := text_remaining;
+                    if dst_avail < step step = dst_avail;
+
+                    memory_copy(dst_chunk.data.data + dst_off, text.data + text_pos, step);
+                    text_pos += step;
+                    text_remaining -= step;
+                    if text_remaining == 0 break;
+
+                    dst_chunk = next_line_chunk(line, dst_chunk);
+                    dst_off = 0;
+                }
             }
         }
 
@@ -1874,6 +1951,7 @@ add_text_to_block(string text) {
     }
 
     buffer_window.cursor = new_cursor;
+    invalidate_syntax_cache(buffer, block_insert_data.start_line);
 }
 
 delete_from_cursor_block(bool back) {
@@ -1923,6 +2001,7 @@ delete_from_cursor_block(bool back) {
     }
 
     buffer_window.cursor = new_cursor;
+    invalidate_syntax_cache(buffer, block_insert_data.start_line);
 }
 
 // Deletions
@@ -2043,6 +2122,8 @@ delete_lines_in_range(Buffer* buffer, BufferLine* line, u32 count, bool delete_a
                 start.length = 0;
                 start.next = null;
                 buffer.line_count = 1;
+                buffer.last_line = start;
+                mark_buffer_changed(buffer);
                 return;
             }
         }
@@ -2050,6 +2131,9 @@ delete_lines_in_range(Buffer* buffer, BufferLine* line, u32 count, bool delete_a
             start.previous.next = new_next;
             if new_next {
                 new_next.previous = start.previous;
+            }
+            else {
+                buffer.last_line = start.previous;
             }
         }
 
@@ -2061,7 +2145,12 @@ delete_lines_in_range(Buffer* buffer, BufferLine* line, u32 count, bool delete_a
         if new_next {
             new_next.previous = start;
         }
+        else {
+            buffer.last_line = start;
+        }
     }
+
+    mark_buffer_changed(buffer);
 }
 
 delete_selected(bool copy = true, bool record = false, bool inserting = false) {
@@ -2270,6 +2359,7 @@ delete_from_cursor(bool back) {
             }
 
             buffer_window.cursor = delete_from_line(line, cursor - delete_length, cursor, false);
+            invalidate_syntax_cache(buffer, buffer_window.line);
         }
     }
     else {
@@ -2283,6 +2373,7 @@ delete_from_cursor(bool back) {
         }
         else {
             delete_from_line(line, cursor, cursor + 1, false);
+            invalidate_syntax_cache(buffer, buffer_window.line);
         }
     }
 }
@@ -2363,9 +2454,41 @@ u32 delete_from_line(BufferLine* line, u32 start, u32 end, bool delete_end_curso
             end++;
         }
 
-        each i in line.length - end {
-            char := get_char(line, end + i);
-            set_char(line, start + i, char);
+        if end < line.length {
+            remaining := line.length - end;
+            src_chunk, src_off := locate_line_chunk(line, end);
+            dst_chunk, dst_off := locate_line_chunk(line, start);
+            while remaining > 0 {
+                src_avail: u64 = line_buffer_length - src_off;
+                dst_avail: u64 = line_buffer_length - dst_off;
+                step := remaining;
+                if src_avail < step step = src_avail;
+                if dst_avail < step step = dst_avail;
+
+                if src_chunk == dst_chunk {
+                    each k in step {
+                        dst_chunk.data[dst_off + k] = src_chunk.data[src_off + k];
+                    }
+                }
+                else {
+                    memory_copy(dst_chunk.data.data + dst_off, src_chunk.data.data + src_off, step);
+                }
+
+                remaining -= step;
+                if remaining == 0 break;
+
+                src_off += cast(u32, step);
+                if src_off >= line_buffer_length {
+                    src_chunk = next_line_chunk(line, src_chunk);
+                    src_off = 0;
+                }
+
+                dst_off += cast(u32, step);
+                if dst_off >= line_buffer_length {
+                    dst_chunk = next_line_chunk(line, dst_chunk);
+                    dst_off = 0;
+                }
+            }
         }
 
         line.length -= end - start;
@@ -2498,6 +2621,9 @@ BufferLine* add_new_line(BufferWindow* buffer_window, Buffer* buffer, BufferLine
         if line.next {
             line.next.previous = new_line;
         }
+        else {
+            buffer.last_line = new_line;
+        }
         new_line.previous = line;
         new_line.next = line.next;
         line.next = new_line;
@@ -2508,6 +2634,7 @@ BufferLine* add_new_line(BufferWindow* buffer_window, Buffer* buffer, BufferLine
     }
 
     buffer.line_count++;
+    mark_buffer_changed(buffer);
 
     return new_line;
 }
@@ -2520,11 +2647,15 @@ BufferLine* add_new_line(BufferWindow* buffer_window, Buffer* buffer, BufferLine
     if line.next {
         line.next.previous = new_line;
     }
+    else {
+        buffer.last_line = new_line;
+    }
     new_line.previous = line;
     new_line.next = line.next;
     line.next = new_line;
 
     buffer.line_count++;
+    mark_buffer_changed(buffer);
     return new_line;
 }
 
@@ -4224,10 +4355,15 @@ struct Buffer {
     line_count: u32;
     line_count_digits: u32;
     lines: BufferLine*;
+    last_line: BufferLine*;
+    structure_generation: u64;
+    syntax_valid_line_count: u32;
+    syntax_valid_line: BufferLine*;
     last_change: Change*;
     next_change: Change*;
     syntax: Syntax*;
     escape_codes: EscapeCode*;
+    last_escape_code: EscapeCode*;
     escape_code_parse_state: EscapeCodeParseState;
     breakpoints: Breakpoint*;
     on_save: OnSave;
@@ -4261,11 +4397,13 @@ clear_buffer_and_window(Buffer* buffer, BufferWindow* buffer_window) {
         buffer.line_count = 1;
         buffer.line_count_digits = 1;
         buffer.lines = allocate_line();
+        buffer.last_line = buffer.lines;
     }
     else if buffer.line_count == 1 {
         free_child_lines(buffer.lines.child);
         buffer.lines.length = 0;
         buffer.lines.child = null;
+        buffer.last_line = buffer.lines;
     }
     else {
         line := buffer.lines;
@@ -4273,6 +4411,7 @@ clear_buffer_and_window(Buffer* buffer, BufferWindow* buffer_window) {
         buffer.line_count = 1;
         buffer.line_count_digits = 1;
         buffer.lines = allocate_line();
+        buffer.last_line = buffer.lines;
 
         while line {
             next := line.next;
@@ -4289,6 +4428,8 @@ clear_buffer_and_window(Buffer* buffer, BufferWindow* buffer_window) {
     }
 
     buffer.escape_codes = null;
+    buffer.last_escape_code = null;
+    mark_buffer_changed(buffer);
 }
 
 line_buffer_length := 500; #const
@@ -4308,9 +4449,11 @@ struct BufferLine {
 
 [flags]
 enum BufferLineFlags : u16 {
-    None     = 0x0;
-    Thinking = 0x1;
-    Message  = 0x2;
+    None             = 0x0;
+    Thinking         = 0x1;
+    Message          = 0x2;
+    SyntaxEndComment = 0x4;
+    SyntaxEndString  = 0x8;
 }
 
 struct EscapeCode {
@@ -4393,6 +4536,10 @@ struct BufferWindow {
     previous: BufferWindow*;
     next: BufferWindow*;
     static_buffer: Buffer*;
+    cached_start_line_index: u32;
+    cached_start_line: BufferLine*;
+    cached_buffer_lines: BufferLine*;
+    cached_buffer_generation: u64;
 }
 
 struct EditorWindow {
@@ -4465,9 +4612,101 @@ Buffer* get_buffer_from_window(BufferWindow* buffer_window) {
     return null;
 }
 
+invalidate_syntax_cache(Buffer* buffer, u32 from_line = 0) {
+    if buffer == null return;
+
+    if from_line == 0 || buffer.syntax_valid_line == null {
+        buffer.syntax_valid_line_count = 0;
+        buffer.syntax_valid_line = null;
+        return;
+    }
+
+    if from_line < buffer.syntax_valid_line_count {
+        steps_back := buffer.syntax_valid_line_count - from_line;
+        if steps_back <= from_line {
+            line := buffer.syntax_valid_line;
+            each i in steps_back {
+                if line == null break;
+                line = line.previous;
+            }
+            if line {
+                buffer.syntax_valid_line = line;
+                buffer.syntax_valid_line_count = from_line;
+            }
+            else {
+                buffer.syntax_valid_line = null;
+                buffer.syntax_valid_line_count = 0;
+            }
+        }
+        else {
+            buffer.syntax_valid_line_count = 0;
+            buffer.syntax_valid_line = null;
+        }
+    }
+}
+
+mark_buffer_changed(Buffer* buffer, u32 from_line = 0) {
+    if buffer == null return;
+    buffer.structure_generation++;
+    invalidate_syntax_cache(buffer, from_line);
+}
+
+BufferLine* get_window_start_line(BufferWindow* window, Buffer* buffer, u32 start_line) {
+    if window.cached_start_line != null &&
+        window.cached_buffer_lines == buffer.lines &&
+        window.cached_buffer_generation == buffer.structure_generation {
+        line := window.cached_start_line;
+        if start_line > window.cached_start_line_index {
+            delta := start_line - window.cached_start_line_index;
+            each i in delta {
+                if line == null break;
+                line = line.next;
+            }
+        }
+        else if start_line < window.cached_start_line_index {
+            delta := window.cached_start_line_index - start_line;
+            each i in delta {
+                if line == null break;
+                line = line.previous;
+            }
+        }
+
+        if line != null {
+            window.cached_start_line_index = start_line;
+            window.cached_start_line = line;
+            return line;
+        }
+    }
+
+    line := get_buffer_line(buffer, start_line);
+    window.cached_start_line_index = start_line;
+    window.cached_start_line = line;
+    window.cached_buffer_lines = buffer.lines;
+    window.cached_buffer_generation = buffer.structure_generation;
+    return line;
+}
+
 BufferLine* get_buffer_line(Buffer* buffer, u32 target_line) {
-    line_number: u32;
+    if buffer.line_count == 0 return buffer.lines;
     target_line = clamp(target_line, 0, buffer.line_count - 1);
+
+    if buffer.last_line != null && buffer.last_line.next == null {
+        if target_line == buffer.line_count - 1 {
+            return buffer.last_line;
+        }
+
+        if target_line > buffer.line_count / 2 {
+            line_number := buffer.line_count - 1;
+            line := buffer.last_line;
+            while line != null && line_number > target_line {
+                line_number--;
+                line = line.previous;
+            }
+            if line != null return line;
+        }
+    }
+
+    line_number: u32;
     line := buffer.lines;
 
     while line != null {
@@ -4479,7 +4718,82 @@ BufferLine* get_buffer_line(Buffer* buffer, u32 target_line) {
         line = line.next;
     }
 
+    if line != null && line.next == null {
+        buffer.last_line = line;
+    }
+
     return line;
+}
+
+struct LineCharCursor {
+    chunk: BufferLine*;
+    chunk_start: u64;
+    chunk_len: u64;
+}
+
+LineCharCursor init_line_char_cursor(BufferLine* line) #inline {
+    cursor: LineCharCursor = {
+        chunk = line;
+        chunk_start = 0;
+        chunk_len = clamp(line.length, 0, line_buffer_length);
+    }
+    return cursor;
+}
+
+u8 get_char_at(LineCharCursor* cursor, BufferLine* line, u64 index) #inline {
+    if index >= line.length return 0;
+
+    if index >= cursor.chunk_start && index < cursor.chunk_start + cursor.chunk_len {
+        return cursor.chunk.data[index - cursor.chunk_start];
+    }
+
+    if index < cursor.chunk_start {
+        cursor.chunk = line;
+        cursor.chunk_start = 0;
+        cursor.chunk_len = clamp(line.length, 0, line_buffer_length);
+    }
+
+    while index >= cursor.chunk_start + cursor.chunk_len {
+        cursor.chunk_start += cursor.chunk_len;
+        if cursor.chunk == line {
+            cursor.chunk = line.child;
+        }
+        else {
+            cursor.chunk = cursor.chunk.next;
+        }
+        if cursor.chunk == null return 0;
+        cursor.chunk_len = cursor.chunk.length;
+    }
+
+    return cursor.chunk.data[index - cursor.chunk_start];
+}
+
+BufferLine*, u32 locate_line_chunk(BufferLine* line, u64 index) {
+    if index < line_buffer_length {
+        return line, cast(u32, index);
+    }
+
+    assert(line.child != null);
+    index -= line_buffer_length;
+    child := line.child;
+    while index >= line_buffer_length {
+        child = child.next;
+        assert(child != null);
+        index -= line_buffer_length;
+    }
+
+    return child, cast(u32, index);
+}
+
+BufferLine* prev_line_chunk(BufferLine* line, BufferLine* chunk) #inline {
+    if chunk == line return null;
+    if chunk.previous != null return chunk.previous;
+    return line;
+}
+
+BufferLine* next_line_chunk(BufferLine* line, BufferLine* chunk) #inline {
+    if chunk == line return line.child;
+    return chunk.next;
 }
 
 u8 get_char(BufferLine* line, u32 index) {
@@ -5124,10 +5438,13 @@ merge_lines(Buffer* buffer, BufferLine* start_line, BufferLine* end_line, u32 en
     start_line.next = end_line.next;
     if start_line.next
         start_line.next.previous = start_line;
+    else
+        buffer.last_line = start_line;
 
     free_line_and_children(end_line);
     buffer.line_count--;
 
+    mark_buffer_changed(buffer);
     calculate_line_digits(buffer);
 }
 
@@ -5155,11 +5472,15 @@ delete_lines(BufferWindow* buffer_window, Buffer* buffer, u32 start_line, u32 en
                 if line.next {
                     line.next.previous = line.previous;
                 }
+                else {
+                    buffer.last_line = line.previous;
+                }
             }
 
             free_line_and_children(line);
             buffer.line_count--;
 
+            mark_buffer_changed(buffer);
             calculate_line_digits(buffer);
             adjust_start_line(buffer_window);
         }

@@ -302,22 +302,22 @@ draw_selected_entry() {
     apply_pending_selected_entry();
     if selected_entry.buffer == null return;
 
-    line_number: u32 = 1;
     available_lines_to_render := global_font_config.max_lines_without_bottom_window;
-    line := selected_entry.buffer.lines;
+    start_line: u32 = clamp(selected_entry.start_line, 0, selected_entry.buffer.line_count - 1);
+    line := get_buffer_line(selected_entry.buffer, start_line);
+    line_number: u32 = start_line + 1;
 
     y := 1.0 - global_font_config.first_line_offset;
 
     render_line_state := init_render_line_state(selected_entry.buffer);
+    if start_line > 0 {
+        prepare_render_at_line(selected_entry.buffer, &render_line_state, start_line, line);
+    }
+
     while line != null && available_lines_to_render > 0 {
-        if line_number > selected_entry.start_line {
-            lines := render_line(&render_line_state, line, 0.0, y, 1.0, line_number, available_lines_to_render, global_font_config.max_chars_per_line, selected_entry.selected_line);
-            y -= global_font_config.line_height * lines;
-            available_lines_to_render -= lines;
-        }
-        else {
-            evaluate_line_without_rendering(&render_line_state, line, line_number);
-        }
+        lines := render_line(&render_line_state, line, 0.0, y, 1.0, line_number, available_lines_to_render, global_font_config.max_chars_per_line, selected_entry.selected_line);
+        y -= global_font_config.line_height * lines;
+        available_lines_to_render -= lines;
 
         line = line.next;
         line_number++;

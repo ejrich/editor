@@ -258,6 +258,14 @@ record_insert_mode_change(Buffer* buffer, u32 line_number, u32 cursor) {
 
 add_changes_to_buffer(Buffer* buffer, ChangeValue value) {
     buffer.has_changes = true;
+    invalidate_line: u32 = 0;
+    if pending_changes.old.start_line >= 0 && value.start_line >= 0 {
+        invalidate_line = cast(u32, pending_changes.old.start_line);
+        if cast(u32, value.start_line) < invalidate_line {
+            invalidate_line = cast(u32, value.start_line);
+        }
+    }
+    invalidate_syntax_cache(buffer, invalidate_line);
     pending_changes.new = value;
     pending_changes.previous = buffer.last_change;
 
@@ -352,6 +360,7 @@ apply_changes(bool forward, u32 changes) {
     }
 
     buffer.has_changes = true;
+    invalidate_syntax_cache(buffer, 0);
     set_current_location(buffer_window.buffer_index, line, cursor);
 }
 

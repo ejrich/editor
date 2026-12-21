@@ -141,6 +141,61 @@ RenderLineState init_render_line_state(Buffer* buffer) #inline {
     return state;
 }
 
+prepare_render_at_line(Buffer* buffer, RenderLineState* state, u32 start_line, BufferLine* first_visible_line) {
+    if start_line == 0 return;
+
+    if state.syntax {
+        if buffer.syntax_valid_line_count < start_line {
+            eval_line: BufferLine*;
+            eval_line_num: u32;
+
+            if buffer.syntax_valid_line_count == 0 || buffer.syntax_valid_line == null {
+                eval_line = buffer.lines;
+                eval_line_num = 1;
+                state.in_multi_line_comment = false;
+                state.in_multi_line_string = false;
+            }
+            else {
+                eval_line = buffer.syntax_valid_line.next;
+                eval_line_num = buffer.syntax_valid_line_count + 1;
+                prev_flags := buffer.syntax_valid_line.flags;
+                state.in_multi_line_comment = (prev_flags & BufferLineFlags.SyntaxEndComment) == BufferLineFlags.SyntaxEndComment;
+                state.in_multi_line_string = (prev_flags & BufferLineFlags.SyntaxEndString) == BufferLineFlags.SyntaxEndString;
+            }
+
+            while eval_line != null && eval_line_num <= start_line {
+                evaluate_line_without_rendering(state, eval_line, eval_line_num);
+
+                syntax_mask := cast(u16, BufferLineFlags.SyntaxEndComment | BufferLineFlags.SyntaxEndString);
+                eval_line.flags = cast(BufferLineFlags, cast(u16, eval_line.flags) & (0xFFFF ^ syntax_mask));
+                if state.in_multi_line_comment {
+                    eval_line.flags |= BufferLineFlags.SyntaxEndComment;
+                }
+                if state.in_multi_line_string {
+                    eval_line.flags |= BufferLineFlags.SyntaxEndString;
+                }
+
+                buffer.syntax_valid_line = eval_line;
+                buffer.syntax_valid_line_count = eval_line_num;
+
+                eval_line = eval_line.next;
+                eval_line_num++;
+            }
+        }
+
+        if first_visible_line != null && first_visible_line.previous != null {
+            prev_flags := first_visible_line.previous.flags;
+            state.in_multi_line_comment = (prev_flags & BufferLineFlags.SyntaxEndComment) == BufferLineFlags.SyntaxEndComment;
+            state.in_multi_line_string = (prev_flags & BufferLineFlags.SyntaxEndString) == BufferLineFlags.SyntaxEndString;
+        }
+    }
+    else if state.next_escape_code {
+        while state.next_escape_code != null && state.next_escape_code.line <= start_line {
+            change_current_escape_code(state);
+        }
+    }
+}
+
 evaluate_line_without_rendering(RenderLineState* state, BufferLine* line, u32 line_number) {
     if state.syntax {
         single_line_comment_length := state.syntax.single_line_comment.length;
@@ -152,10 +207,11 @@ evaluate_line_without_rendering(RenderLineState* state, BufferLine* line, u32 li
 
         if max_length {
             escaping := false;
-            i := 0;
+            i: u64 = 0;
+            line_cursor := init_line_char_cursor(line);
 
             while i < line.length {
-                char := get_char(line, i);
+                char := get_char_at(&line_cursor, line, i);
                 if is_whitespace(char) {
                     escaping = false;
                 }
@@ -164,7 +220,7 @@ evaluate_line_without_rendering(RenderLineState* state, BufferLine* line, u32 li
                         escaping = !escaping;
                     }
                     else {
-                        if !escaping && match_value_in_line(line, char, state.syntax.multi_line_string_boundary, i) {
+                        if !escaping && match_value_in_line(line, line_cursor, char, state.syntax.multi_line_string_boundary, i) {
                             state.in_multi_line_string = false;
                             i += multi_line_string_boundary_length - 1;
                         }
@@ -185,19 +241,19 @@ evaluate_line_without_rendering(RenderLineState* state, BufferLine* line, u32 li
                 }
                 else {
                     if state.in_multi_line_comment {
-                        if match_value_in_line(line, char, state.syntax.multi_line_comment_end, i) {
+                        if match_value_in_line(line, line_cursor, char, state.syntax.multi_line_comment_end, i) {
                             state.in_multi_line_comment = false;
                             i += multi_line_comment_end_length - 1;
                         }
                     }
-                    else if single_line_comment_length > 0 && match_value_in_line(line, char, state.syntax.single_line_comment, i) {
+                    else if single_line_comment_length > 0 && match_value_in_line(line, line_cursor, char, state.syntax.single_line_comment, i) {
                         break;
                     }
-                    else if multi_line_comment_start_length > 0 && match_value_in_line(line, char, state.syntax.multi_line_comment_start, i) {
+                    else if multi_line_comment_start_length > 0 && match_value_in_line(line, line_cursor, char, state.syntax.multi_line_comment_start, i) {
                         state.in_multi_line_comment = true;
                         i += multi_line_comment_start_length - 1;
                     }
-                    else if multi_line_string_boundary_length > 0 && match_value_in_line(line, char, state.syntax.multi_line_string_boundary, i) {
+                    else if multi_line_string_boundary_length > 0 && match_value_in_line(line, line_cursor, char, state.syntax.multi_line_string_boundary, i) {
                         state.in_multi_line_string = true;
                         i += multi_line_string_boundary_length - 1;
                     }
@@ -577,6 +633,8 @@ u32, float, float render_line_with_cursor_and_state(FontTexture* font_texture, R
     line_color_set: = false;
     line_color: Vector4;
 
+    line_char_cursor := init_line_char_cursor(line);
+
     if state.syntax {
         single_line_comment_length = state.syntax.single_line_comment.length;
         multi_line_comment_start_length = state.syntax.multi_line_comment_start.length;
@@ -585,7 +643,7 @@ u32, float, float render_line_with_cursor_and_state(FontTexture* font_texture, R
 
         if line.length > 0 && state.syntax.line_color_modifiers.length > 0 {
             each modifier in state.syntax.line_color_modifiers {
-                if match_value_in_line(line, line.data.data[0], modifier.start, 0) {
+                if match_value_in_line(line, line_char_cursor, line.data.data[0], modifier.start, 0) {
                     line_color_set = true;
                     line_color = appearance.syntax_colors[cast(u8, modifier.color)];
                 }
@@ -612,7 +670,7 @@ u32, float, float render_line_with_cursor_and_state(FontTexture* font_texture, R
             line_count++;
         }
 
-        char := get_char(line, i);
+        char := get_char_at(&line_char_cursor, line, i);
         if char < glyphs.length {
             glyph := glyphs[char];
 
@@ -674,7 +732,7 @@ u32, float, float render_line_with_cursor_and_state(FontTexture* font_texture, R
                             escaping = !escaping;
                         }
                         else {
-                            if !escaping && match_value_in_line(line, char, state.syntax.multi_line_string_boundary, i) {
+                            if !escaping && match_value_in_line(line, line_char_cursor, char, state.syntax.multi_line_string_boundary, i) {
                                 reset_state_after = multi_line_string_boundary_length - 1;
                             }
                             escaping = false;
@@ -706,11 +764,11 @@ u32, float, float render_line_with_cursor_and_state(FontTexture* font_texture, R
                     }
                     else if !state.in_single_line_comment {
                         if state.in_multi_line_comment {
-                            if match_value_in_line(line, char, state.syntax.multi_line_comment_end, i) {
+                            if match_value_in_line(line, line_char_cursor, char, state.syntax.multi_line_comment_end, i) {
                                 reset_state_after = multi_line_comment_end_length - 1;
                             }
                         }
-                        else if single_line_comment_length > 0 && match_value_in_line(line, char, state.syntax.single_line_comment, i) {
+                        else if single_line_comment_length > 0 && match_value_in_line(line, line_char_cursor, char, state.syntax.single_line_comment, i) {
                             if i >= line_start {
                                 check_for_keyword(state, quad_data, length);
                             }
@@ -719,7 +777,7 @@ u32, float, float render_line_with_cursor_and_state(FontTexture* font_texture, R
                                 font_color = appearance.comment_color;
                             }
                         }
-                        else if multi_line_comment_start_length > 0 && match_value_in_line(line, char, state.syntax.multi_line_comment_start, i) {
+                        else if multi_line_comment_start_length > 0 && match_value_in_line(line, line_char_cursor, char, state.syntax.multi_line_comment_start, i) {
                             if i >= line_start {
                                 check_for_keyword(state, quad_data, length);
                             }
@@ -729,7 +787,7 @@ u32, float, float render_line_with_cursor_and_state(FontTexture* font_texture, R
                                 font_color = appearance.comment_color;
                             }
                         }
-                        else if multi_line_string_boundary_length > 0 && match_value_in_line(line, char, state.syntax.multi_line_string_boundary, i) {
+                        else if multi_line_string_boundary_length > 0 && match_value_in_line(line, line_char_cursor, char, state.syntax.multi_line_string_boundary, i) {
                             if i >= line_start {
                                 check_for_keyword(state, quad_data, length);
                             }
@@ -854,12 +912,12 @@ check_for_keyword(RenderLineState* state, Array<QuadInstanceData> quad_data, int
     }
 }
 
-bool match_value_in_line(BufferLine* line, u8 char, string value, int i) {
+bool match_value_in_line(BufferLine* line, LineCharCursor cursor, u8 char, string value, u64 i) {
     matched := false;
     if char == value[0] && i + value.length <= line.length {
         matched = true;
         each j in 1..value.length - 1 {
-            next_char := get_char(line, i + j);
+            next_char := get_char_at(&cursor, line, i + j);
             if next_char != value[j] {
                 matched = false;
                 break;
