@@ -25,7 +25,6 @@ struct WorkQueue {
     end: u64;
     count: u64;
     completed: u64;
-    mutex: Semaphore;
     semaphore: Semaphore;
     entries: Array<QueueItem>[queue_size];
 }
@@ -61,18 +60,24 @@ queue_work(WorkQueue* queue, Callback callback) {
 
 queue_work(WorkQueue* queue, Callback callback, JobData data) {
     while true {
-        semaphore_wait(&queue.mutex);
-        next_end := (queue.end + 1) % queue_size;
-        if next_end != queue.start {
-            queue.entries[queue.end] = { callback = callback; data = data; }
-            queue.end = next_end;
-            atomic_increment(&queue.count);
-            semaphore_release(&queue.mutex);
-            semaphore_release(&queue.semaphore);
-            return;
+        position := queue.end;
+        entry := &queue.entries[position & queue_mask];
+        sequence := entry.sequence;
+        difference := cast(s64, sequence) - cast(s64, position);
+
+        if difference == 0 {
+            if compare_exchange(&queue.end, position + 1, position) == position {
+                entry.callback = callback;
+                entry.data = data;
+                atomic_increment(&queue.count);
+                compare_exchange(&entry.sequence, position + 1, position);
+                semaphore_release(&queue.semaphore);
+                return;
+            }
         }
-        semaphore_release(&queue.mutex);
-        sleep(1);
+        else if difference < 0 {
+            sleep(1);
+        }
     }
 }
 
@@ -92,8 +97,13 @@ thread_count: int;
 thread_index := 0;
 
 init_work_queue(WorkQueue* queue, int thread_count) {
-    create_semaphore(&queue.mutex, initial_value = 1);
-    create_semaphore(&queue.semaphore, 65536);
+    each i in queue_size {
+        if i >= queue.end {
+            queue.entries[i].sequence = i;
+        }
+    }
+
+    create_semaphore(&queue.semaphore, 65536, cast(u32, queue.end - queue.start));
 
     each i in thread_count {
         create_thread(thread_worker, queue);
@@ -113,25 +123,37 @@ void* thread_worker(void* queue) {
 }
 
 queue_size := 2048; #const
+queue_mask := queue_size - 1; #const
 
 struct QueueItem {
+    sequence: u64;
     callback: Callback;
     data: JobData;
 }
 
 bool execute_queued_item(WorkQueue* queue, int thread_index) {
-    semaphore_wait(&queue.mutex);
-    if queue.start == queue.end {
-        semaphore_release(&queue.mutex);
-        return true;
+    while true {
+        position := queue.start;
+        entry := &queue.entries[position & queue_mask];
+        sequence := entry.sequence;
+        difference := cast(s64, sequence) - cast(s64, position + 1);
+
+        if difference == 0 {
+            if compare_exchange(&queue.start, position + 1, position) == position {
+                callback := entry.callback;
+                data := entry.data;
+                compare_exchange(&entry.sequence, position + queue_size, position + 1);
+
+                callback(thread_index, data);
+                atomic_increment(&queue.completed);
+
+                return false;
+            }
+        }
+        else if difference < 0 {
+            return true;
+        }
     }
 
-    queue_item := queue.entries[queue.start];
-    queue.start = (queue.start + 1) % queue_size;
-    semaphore_release(&queue.mutex);
-
-    queue_item.callback(thread_index, queue_item.data);
-    atomic_increment(&queue.completed);
-
-    return false;
+    return true;
 }

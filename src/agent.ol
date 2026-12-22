@@ -3,7 +3,6 @@
 #import "tools.ol"
 
 init_agent() {
-    create_semaphore(&address_infos_mutex, initial_value = 1);
     queue_work(&low_priority_queue, load_models_job);
 }
 
@@ -2329,30 +2328,34 @@ struct AddressInfoRecord {
     domain: string;
     port: string;
     address_info: AddressInfo;
+    next: AddressInfoRecord*;
 }
 
-address_infos: Array<AddressInfoRecord>;
-address_infos_mutex: Semaphore;
+address_infos_head: AddressInfoRecord*;
 
 bool, AddressInfo lookup_address(string domain, string port) {
-    semaphore_wait(&address_infos_mutex);
-    each record in address_infos {
+    record := address_infos_head;
+    while record {
         if record.domain == domain && record.port == port {
-            result := record.address_info;
-            semaphore_release(&address_infos_mutex);
-            return true, result;
+            return true, record.address_info;
         }
+        record = record.next;
     }
-    semaphore_release(&address_infos_mutex);
 
     success, address_info := lookup_ip_address_tcp(domain, port);
     if success {
-        record: AddressInfoRecord = {
-            domain = domain; port = port; address_info = address_info;
+        new_record := new<AddressInfoRecord>();
+        new_record.domain = domain;
+        new_record.port = port;
+        new_record.address_info = address_info;
+
+        while true {
+            head := address_infos_head;
+            new_record.next = head;
+            if compare_exchange(&address_infos_head, new_record, head) == head {
+                break;
+            }
         }
-        semaphore_wait(&address_infos_mutex);
-        array_insert(&address_infos, record, allocate, reallocate);
-        semaphore_release(&address_infos_mutex);
     }
 
     return success, address_info;

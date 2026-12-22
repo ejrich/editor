@@ -364,14 +364,13 @@ init_subsystems() {
     init_display();
     load_settings();
     load_keybinds();
-    init_agent();
 
     create_window();
     init_thread_pool();
+    init_agent();
     init_clipboard();
     init_graphics();
     init_text();
-    init_list();
     init_search();
     init_source_control();
 }

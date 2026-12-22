@@ -1,7 +1,3 @@
-init_list() {
-    create_semaphore(&selected_entry_mutex, initial_value = 1);
-}
-
 start_list_mode(string title, ListEntries entries, ListTotal total, Callback load_entry, ListFilter filter, ListDrawEntry draw = null, ListEntrySelect select = null, ListEntryAction action = null, ListCleanup cleanup = null, string initial_value = empty_string, bool* loading = null) {
     list = {
         displaying = true;
@@ -178,24 +174,22 @@ struct SelectedEntry {
 }
 
 set_pending_selected_entry(u64 request_id, Buffer* buffer, bool can_free_buffer, int start_line = 0, int selected_line = -1) {
-    semaphore_wait(&selected_entry_mutex);
     if request_id == selected_entry_request_id {
-        if has_pending_selected_entry && pending_selected_entry.can_free_buffer {
-            free_buffer(pending_selected_entry.buffer);
-        }
-        pending_selected_entry = {
+        entry := new<SelectedEntry>();
+        *entry = {
             request_id = request_id;
             buffer = buffer;
             can_free_buffer = can_free_buffer;
             start_line = start_line;
             selected_line = selected_line;
         }
-        has_pending_selected_entry = true;
+
+        previous := exchange_pending_selected_entry(entry);
+        free_pending_selected_entry(previous);
     }
     else if can_free_buffer {
         free_buffer(buffer);
     }
-    semaphore_release(&selected_entry_mutex);
 
     trigger_window_update();
 }
@@ -349,16 +343,31 @@ interface ListEntrySelect(int key)
 interface ListEntryAction(int key)
 interface ListCleanup()
 
-u64 reset_selected_entry(int key = -1) {
-    semaphore_wait(&selected_entry_mutex);
-    selected_entry_request_id++;
-    request_id := selected_entry_request_id;
-    if has_pending_selected_entry && pending_selected_entry.can_free_buffer {
-        free_buffer(pending_selected_entry.buffer);
+SelectedEntry* exchange_pending_selected_entry(SelectedEntry* new_entry) {
+    while true {
+        current := pending_selected_entry;
+        if compare_exchange(&pending_selected_entry, new_entry, current) == current {
+            return current;
+        }
     }
-    has_pending_selected_entry = false;
-    pending_selected_entry.buffer = null;
-    semaphore_release(&selected_entry_mutex);
+
+    return null;
+}
+
+free_pending_selected_entry(SelectedEntry* entry) {
+    if entry == null return;
+    if entry.can_free_buffer {
+        free_buffer(entry.buffer);
+    }
+    free_allocation(entry);
+}
+
+u64 reset_selected_entry(int key = -1) {
+    request_id := selected_entry_request_id + 1;
+    compare_exchange(&selected_entry_request_id, request_id, request_id - 1);
+
+    previous := exchange_pending_selected_entry(null);
+    free_pending_selected_entry(previous);
 
     if selected_entry.can_free_buffer {
         free_buffer(selected_entry.buffer);
@@ -376,34 +385,28 @@ u64 reset_selected_entry(int key = -1) {
 }
 
 apply_pending_selected_entry() {
-    semaphore_wait(&selected_entry_mutex);
-    defer semaphore_release(&selected_entry_mutex);
-
-    if has_pending_selected_entry {
-        if pending_selected_entry.request_id == selected_entry_request_id {
+    pending := exchange_pending_selected_entry(null);
+    if pending {
+        if pending.request_id == selected_entry_request_id {
             if selected_entry.can_free_buffer {
                 free_buffer(selected_entry.buffer);
             }
             selected_entry = {
-                buffer = pending_selected_entry.buffer;
-                can_free_buffer = pending_selected_entry.can_free_buffer;
-                start_line = pending_selected_entry.start_line;
-                selected_line = pending_selected_entry.selected_line;
+                buffer = pending.buffer;
+                can_free_buffer = pending.can_free_buffer;
+                start_line = pending.start_line;
+                selected_line = pending.selected_line;
             }
+            free_allocation(pending);
         }
-        else if pending_selected_entry.can_free_buffer {
-            free_buffer(pending_selected_entry.buffer);
+        else {
+            free_pending_selected_entry(pending);
         }
-
-        has_pending_selected_entry = false;
-        pending_selected_entry.buffer = null;
     }
 }
 
 list: ListData;
 selected_entry: SelectedEntry;
 
-pending_selected_entry: SelectedEntry;
-has_pending_selected_entry: bool;
+pending_selected_entry: SelectedEntry*;
 selected_entry_request_id: u64;
-selected_entry_mutex: Semaphore;

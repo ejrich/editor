@@ -1,6 +1,5 @@
 init_search() {
     create_semaphore(&search_result_mutex, initial_value = 1);
-    create_semaphore(&allocate_search_result_mutex, initial_value = 1);
 }
 
 open_files_list() {
@@ -687,11 +686,7 @@ cleanup_files() {
     }
 
     file_entries.length = 0;
-    semaphore_wait(&allocate_search_result_mutex);
-    each results_string in search_results_strings {
-        results_string.cursor = 0;
-    }
-    semaphore_release(&allocate_search_result_mutex);
+    reset_search_results_strings();
 }
 
 open_file_to_buffer(int key) {
@@ -778,11 +773,7 @@ change_search_filter(string filter) {
     semaphore_release(&search_result_mutex);
 
     displayed_search_results.length = 0;
-    semaphore_wait(&allocate_search_result_mutex);
-    each results_string in search_results_strings {
-        results_string.cursor = 0;
-    }
-    semaphore_release(&allocate_search_result_mutex);
+    reset_search_results_strings();
 
     if !string_is_empty(filter) {
         data: JobData;
@@ -1283,10 +1274,18 @@ bool add_search_result(string file, Directory* parent_directory, int line, int c
 struct SearchResultsStrings {
     cursor: u64;
     pointer: u8*;
+    next: SearchResultsStrings*;
 }
 search_results_strings_size := 50000; #const
-search_results_strings: Array<SearchResultsStrings>;
-allocate_search_result_mutex: Semaphore;
+search_results_strings_head: SearchResultsStrings*;
+
+reset_search_results_strings() {
+    chunk := search_results_strings_head;
+    while chunk {
+        chunk.cursor = 0;
+        chunk = chunk.next;
+    }
+}
 
 void allocate_string_for_search_result(string* value) {
     old_data := value.data;
@@ -1294,25 +1293,48 @@ void allocate_string_for_search_result(string* value) {
     memory_copy(value.data, old_data, value.length);
 }
 
+SearchResultsStrings* create_search_results_strings_chunk(u64 initial_cursor) {
+    chunk := new<SearchResultsStrings>();
+    chunk.cursor = initial_cursor;
+    chunk.pointer = allocate(search_results_strings_size);
+    chunk.next = null;
+    return chunk;
+}
+
 void* allocate_for_search_result(u64 length) {
-    semaphore_wait(&allocate_search_result_mutex);
-    defer semaphore_release(&allocate_search_result_mutex);
-
-    each results_string in search_results_strings {
-        if results_string.cursor + length < search_results_strings_size {
-            pointer := results_string.pointer + results_string.cursor;
-            results_string.cursor += length;
-            return pointer;
-        }
-    }
-
     assert(length < search_results_strings_size);
-    pointer := allocate(search_results_strings_size);
-    results_strings: SearchResultsStrings = {
-        cursor = length;
-        pointer = pointer;
+
+    if search_results_strings_head == null {
+        new_chunk := create_search_results_strings_chunk(length);
+        if compare_exchange(&search_results_strings_head, new_chunk, null) == null {
+            return new_chunk.pointer;
+        }
+        free_allocation(new_chunk.pointer);
+        free_allocation(new_chunk);
     }
 
-    array_insert(&search_results_strings, results_strings, allocate, reallocate);
-    return pointer;
+    chunk := search_results_strings_head;
+    while true {
+        while true {
+            cursor := chunk.cursor;
+            if cursor + length >= search_results_strings_size break;
+
+            if compare_exchange(&chunk.cursor, cursor + length, cursor) == cursor {
+                return chunk.pointer + cursor;
+            }
+        }
+
+        if chunk.next == null {
+            new_chunk := create_search_results_strings_chunk(length);
+            if compare_exchange(&chunk.next, new_chunk, null) == null {
+                return new_chunk.pointer;
+            }
+            free_allocation(new_chunk.pointer);
+            free_allocation(new_chunk);
+        }
+
+        chunk = chunk.next;
+    }
+
+    return null;
 }
