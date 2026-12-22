@@ -67,6 +67,35 @@ enum SyntaxColor : u8 {
 
 syntax_colors := 7; #const
 
+int compare_strings(string a, string b) #inline {
+    minimum_length := a.length;
+    if b.length < minimum_length minimum_length = b.length;
+
+    each i in minimum_length {
+        if a[i] < b[i] return -1;
+        if a[i] > b[i] return 1;
+    }
+
+    if a.length < b.length return -1;
+    if a.length > b.length return 1;
+    return 0;
+}
+
+#run {
+    each syntax in syntax_configurations {
+        if syntax.keywords.length > 1 {
+            each i in 1..syntax.keywords.length - 1 {
+                previous := syntax.keywords[i - 1].value;
+                current := syntax.keywords[i].value;
+                if compare_strings(previous, current) >= 0 {
+                    error_message := temp_string("Syntax keywords for '", syntax.extension, "' are not sorted: '", previous, "' before '", current, "'");
+                    report_error(error_message);
+                }
+            }
+        }
+    }
+}
+
 #private
 
 syntax_configurations: Array<Syntax> = [
@@ -118,6 +147,7 @@ syntax_configurations: Array<Syntax> = [
     {
         extension = "cpp";
         keywords = [
+            { value = "__cplusplus";      color = SyntaxColor.Purple; },
             { value = "auto";             color = SyntaxColor.Orange; },
             { value = "bool";             color = SyntaxColor.Yellow; },
             { value = "break";            color = SyntaxColor.Red; },
@@ -126,8 +156,8 @@ syntax_configurations: Array<Syntax> = [
             { value = "char";             color = SyntaxColor.Yellow; },
             { value = "class";            color = SyntaxColor.Aqua; },
             { value = "const";            color = SyntaxColor.Orange; },
-            { value = "constexpr";        color = SyntaxColor.Orange; },
             { value = "const_cast";       color = SyntaxColor.Red; },
+            { value = "constexpr";        color = SyntaxColor.Orange; },
             { value = "continue";         color = SyntaxColor.Red; },
             { value = "decltype";         color = SyntaxColor.Orange; },
             { value = "default";          color = SyntaxColor.Red; },
@@ -157,8 +187,8 @@ syntax_configurations: Array<Syntax> = [
             { value = "nullptr";          color = SyntaxColor.Purple; },
             { value = "nullptr_t";        color = SyntaxColor.Yellow; },
             { value = "override";         color = SyntaxColor.Yellow; },
-            { value = "protected";        color = SyntaxColor.Red; },
             { value = "private";          color = SyntaxColor.Red; },
+            { value = "protected";        color = SyntaxColor.Red; },
             { value = "public";           color = SyntaxColor.Red; },
             { value = "register";         color = SyntaxColor.Orange; },
             { value = "reinterpret_cast"; color = SyntaxColor.Red; },
@@ -186,7 +216,6 @@ syntax_configurations: Array<Syntax> = [
             { value = "volatile";         color = SyntaxColor.Orange; },
             { value = "wchar_t";          color = SyntaxColor.Yellow; },
             { value = "while";            color = SyntaxColor.Red; },
-            { value = "__cplusplus";      color = SyntaxColor.Purple; },
         ]
         max_keyword_length = 16;
         single_line_comment = "//";
@@ -381,48 +410,48 @@ syntax_configurations: Array<Syntax> = [
     {
         extension = "ol";
         keywords = [
-            { value = "return";    color = SyntaxColor.Red; },
-            { value = "true";      color = SyntaxColor.Purple; },
-            { value = "false";     color = SyntaxColor.Purple; },
-            { value = "if";        color = SyntaxColor.Red; },
-            { value = "else";      color = SyntaxColor.Red; },
-            { value = "while";     color = SyntaxColor.Red; },
-            { value = "each";      color = SyntaxColor.Red; },
-            { value = "in";        color = SyntaxColor.Orange; },
-            { value = "out";       color = SyntaxColor.Orange; },
-            { value = "struct";    color = SyntaxColor.Aqua; },
-            { value = "enum";      color = SyntaxColor.Aqua; },
-            { value = "union";     color = SyntaxColor.Aqua; },
-            { value = "interface"; color = SyntaxColor.Aqua; },
-            { value = "null";      color = SyntaxColor.Purple; },
-            { value = "cast";      color = SyntaxColor.Orange; },
-            { value = "operator";  color = SyntaxColor.Orange; },
-            { value = "break";     color = SyntaxColor.Red; },
-            { value = "continue";  color = SyntaxColor.Red; },
-            { value = "asm";       color = SyntaxColor.Orange; },
-            { value = "switch";    color = SyntaxColor.Red; },
-            { value = "case";      color = SyntaxColor.Red; },
-            { value = "default";   color = SyntaxColor.Red; },
-            { value = "defer";     color = SyntaxColor.Orange; },
-            { value = "void";      color = SyntaxColor.Yellow; },
-            { value = "bool";      color = SyntaxColor.Yellow; },
-            { value = "s8";        color = SyntaxColor.Yellow; },
-            { value = "u8";        color = SyntaxColor.Yellow; },
-            { value = "s16";       color = SyntaxColor.Yellow; },
-            { value = "u16";       color = SyntaxColor.Yellow; },
-            { value = "int";       color = SyntaxColor.Yellow; },
-            { value = "s32";       color = SyntaxColor.Yellow; },
-            { value = "u32";       color = SyntaxColor.Yellow; },
-            { value = "s64";       color = SyntaxColor.Yellow; },
-            { value = "u64";       color = SyntaxColor.Yellow; },
-            { value = "float";     color = SyntaxColor.Yellow; },
-            { value = "float64";   color = SyntaxColor.Yellow; },
-            { value = "Type";      color = SyntaxColor.Yellow; },
-            { value = "string";    color = SyntaxColor.Yellow; },
+            { value = "Any";       color = SyntaxColor.Yellow; },
             { value = "Array";     color = SyntaxColor.Yellow; },
             { value = "CArray";    color = SyntaxColor.Yellow; },
             { value = "Params";    color = SyntaxColor.Orange; },
-            { value = "Any";       color = SyntaxColor.Yellow; },
+            { value = "Type";      color = SyntaxColor.Yellow; },
+            { value = "asm";       color = SyntaxColor.Orange; },
+            { value = "bool";      color = SyntaxColor.Yellow; },
+            { value = "break";     color = SyntaxColor.Red; },
+            { value = "case";      color = SyntaxColor.Red; },
+            { value = "cast";      color = SyntaxColor.Orange; },
+            { value = "continue";  color = SyntaxColor.Red; },
+            { value = "default";   color = SyntaxColor.Red; },
+            { value = "defer";     color = SyntaxColor.Orange; },
+            { value = "each";      color = SyntaxColor.Red; },
+            { value = "else";      color = SyntaxColor.Red; },
+            { value = "enum";      color = SyntaxColor.Aqua; },
+            { value = "false";     color = SyntaxColor.Purple; },
+            { value = "float";     color = SyntaxColor.Yellow; },
+            { value = "float64";   color = SyntaxColor.Yellow; },
+            { value = "if";        color = SyntaxColor.Red; },
+            { value = "in";        color = SyntaxColor.Orange; },
+            { value = "int";       color = SyntaxColor.Yellow; },
+            { value = "interface"; color = SyntaxColor.Aqua; },
+            { value = "null";      color = SyntaxColor.Purple; },
+            { value = "operator";  color = SyntaxColor.Orange; },
+            { value = "out";       color = SyntaxColor.Orange; },
+            { value = "return";    color = SyntaxColor.Red; },
+            { value = "s16";       color = SyntaxColor.Yellow; },
+            { value = "s32";       color = SyntaxColor.Yellow; },
+            { value = "s64";       color = SyntaxColor.Yellow; },
+            { value = "s8";        color = SyntaxColor.Yellow; },
+            { value = "string";    color = SyntaxColor.Yellow; },
+            { value = "struct";    color = SyntaxColor.Aqua; },
+            { value = "switch";    color = SyntaxColor.Red; },
+            { value = "true";      color = SyntaxColor.Purple; },
+            { value = "u16";       color = SyntaxColor.Yellow; },
+            { value = "u32";       color = SyntaxColor.Yellow; },
+            { value = "u64";       color = SyntaxColor.Yellow; },
+            { value = "u8";        color = SyntaxColor.Yellow; },
+            { value = "union";     color = SyntaxColor.Aqua; },
+            { value = "void";      color = SyntaxColor.Yellow; },
+            { value = "while";     color = SyntaxColor.Red; },
         ]
         max_keyword_length = 9;
         single_line_comment = "//";

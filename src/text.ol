@@ -146,47 +146,47 @@ prepare_render_at_line(Buffer* buffer, RenderLineState* state, u32 start_line, B
 
     if state.syntax {
         if buffer.syntax_valid_line_count < start_line {
-            eval_line: BufferLine*;
-            eval_line_num: u32;
+            evaluated_line: BufferLine*;
+            evaluated_line_number: u32;
 
             if buffer.syntax_valid_line_count == 0 || buffer.syntax_valid_line == null {
-                eval_line = buffer.lines;
-                eval_line_num = 1;
+                evaluated_line = buffer.lines;
+                evaluated_line_number = 1;
                 state.in_multi_line_comment = false;
                 state.in_multi_line_string = false;
             }
             else {
-                eval_line = buffer.syntax_valid_line.next;
-                eval_line_num = buffer.syntax_valid_line_count + 1;
-                prev_flags := buffer.syntax_valid_line.flags;
-                state.in_multi_line_comment = (prev_flags & BufferLineFlags.SyntaxEndComment) == BufferLineFlags.SyntaxEndComment;
-                state.in_multi_line_string = (prev_flags & BufferLineFlags.SyntaxEndString) == BufferLineFlags.SyntaxEndString;
+                evaluated_line = buffer.syntax_valid_line.next;
+                evaluated_line_number = buffer.syntax_valid_line_count + 1;
+                previous_flags := buffer.syntax_valid_line.flags;
+                state.in_multi_line_comment = (previous_flags & BufferLineFlags.SyntaxEndComment) == BufferLineFlags.SyntaxEndComment;
+                state.in_multi_line_string = (previous_flags & BufferLineFlags.SyntaxEndString) == BufferLineFlags.SyntaxEndString;
             }
 
-            while eval_line != null && eval_line_num <= start_line {
-                evaluate_line_without_rendering(state, eval_line, eval_line_num);
+            while evaluated_line != null && evaluated_line_number <= start_line {
+                evaluate_line_without_rendering(state, evaluated_line, evaluated_line_number);
 
                 syntax_mask := cast(u16, BufferLineFlags.SyntaxEndComment | BufferLineFlags.SyntaxEndString);
-                eval_line.flags = cast(BufferLineFlags, cast(u16, eval_line.flags) & (0xFFFF ^ syntax_mask));
+                evaluated_line.flags = cast(BufferLineFlags, cast(u16, evaluated_line.flags) & (0xFFFF ^ syntax_mask));
                 if state.in_multi_line_comment {
-                    eval_line.flags |= BufferLineFlags.SyntaxEndComment;
+                    evaluated_line.flags |= BufferLineFlags.SyntaxEndComment;
                 }
                 if state.in_multi_line_string {
-                    eval_line.flags |= BufferLineFlags.SyntaxEndString;
+                    evaluated_line.flags |= BufferLineFlags.SyntaxEndString;
                 }
 
-                buffer.syntax_valid_line = eval_line;
-                buffer.syntax_valid_line_count = eval_line_num;
+                buffer.syntax_valid_line = evaluated_line;
+                buffer.syntax_valid_line_count = evaluated_line_number;
 
-                eval_line = eval_line.next;
-                eval_line_num++;
+                evaluated_line = evaluated_line.next;
+                evaluated_line_number++;
             }
         }
 
         if first_visible_line != null && first_visible_line.previous != null {
-            prev_flags := first_visible_line.previous.flags;
-            state.in_multi_line_comment = (prev_flags & BufferLineFlags.SyntaxEndComment) == BufferLineFlags.SyntaxEndComment;
-            state.in_multi_line_string = (prev_flags & BufferLineFlags.SyntaxEndString) == BufferLineFlags.SyntaxEndString;
+            previous_flags := first_visible_line.previous.flags;
+            state.in_multi_line_comment = (previous_flags & BufferLineFlags.SyntaxEndComment) == BufferLineFlags.SyntaxEndComment;
+            state.in_multi_line_string = (previous_flags & BufferLineFlags.SyntaxEndString) == BufferLineFlags.SyntaxEndString;
         }
     }
     else if state.next_escape_code {
@@ -890,13 +890,20 @@ bool is_text_character(u8 char) {
 
 check_for_keyword(RenderLineState* state, Array<QuadInstanceData> quad_data, int length) {
     if state.current_word_cursor > 0 {
-        if state.current_word_cursor <= state.syntax.max_keyword_length {
+        if state.current_word_cursor <= state.syntax.max_keyword_length && state.syntax.keywords.length > 0 {
             current_word: string = {
                 length = state.current_word_cursor;
                 data = state.current_word_buffer.data;
             }
-            each keyword in state.syntax.keywords {
-                if keyword.value == current_word {
+
+            keywords := state.syntax.keywords;
+            low := 0;
+            high := keywords.length - 1;
+            while low <= high {
+                middle := low + (high - low) / 2;
+                keyword := keywords[middle];
+                comparison := compare_strings(keyword.value, current_word);
+                if comparison == 0 {
                     color := appearance.syntax_colors[cast(u8, keyword.color)];
                     chars_to_color := clamp(keyword.value.length, 0, length);
                     if chars_to_color > 0 {
@@ -905,6 +912,12 @@ check_for_keyword(RenderLineState* state, Array<QuadInstanceData> quad_data, int
                         }
                     }
                     break;
+                }
+                else if comparison < 0 {
+                    low = middle + 1;
+                }
+                else {
+                    high = middle - 1;
                 }
             }
         }

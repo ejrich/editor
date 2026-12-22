@@ -186,11 +186,11 @@ BufferLine* allocate_line(BufferLine* parent = null, BufferLine* previous = null
         if id == LINE_EMPTY_ID break;
 
         tag := head >> 32;
-        arena_idx := id >> 16;
-        slot_idx := id & 0xFFFF;
-        line: BufferLine* = line_arenas[arena_idx].data + (cast(u64, slot_idx) * line_memory_size);
-        next_id_ptr := cast(u32*, &line.next);
-        next_id := *next_id_ptr;
+        arena_index := id >> 16;
+        slot_index := id & 0xFFFF;
+        line: BufferLine* = line_arenas[arena_index].data + (cast(u64, slot_index) * line_memory_size);
+        next_id_pointer := cast(u32*, &line.next);
+        next_id := *next_id_pointer;
 
         new_head := ((tag + 1) << 32) | cast(u64, next_id);
         if compare_exchange(&line_free_head, new_head, head) == head {
@@ -266,14 +266,14 @@ free_line(BufferLine* line) {
 
     line.allocated = false;
     id := (cast(u32, line.arena_index) << 16) | cast(u32, line.index);
-    next_id_ptr := cast(u32*, &line.next);
+    next_id_pointer := cast(u32*, &line.next);
 
     while true {
         head := line_free_head;
         old_id := cast(u32, head & 0xFFFFFFFF);
         tag := head >> 32;
 
-        *next_id_ptr = old_id;
+        *next_id_pointer = old_id;
         new_head := ((tag + 1) << 32) | cast(u64, id);
         if compare_exchange(&line_free_head, new_head, head) == head {
             return;
@@ -372,8 +372,8 @@ init_fixed_arena(FixedBlockArena* arena, u64 block_size, u32 count) {
 }
 
 bool is_in_fixed_arena(FixedBlockArena* arena, void* pointer) #inline {
-    addr := cast(u64, pointer);
-    return addr >= cast(u64, arena.data) && addr < arena.data_end;
+    address := cast(u64, pointer);
+    return address >= cast(u64, arena.data) && address < arena.data_end;
 }
 
 bool, void* try_fixed_allocation(FixedBlockArena* arena) {
@@ -386,14 +386,14 @@ bool, void* try_fixed_allocation(FixedBlockArena* arena) {
         if index == FIXED_EMPTY_INDEX break;
 
         tag := head >> 32;
-        ptr := arena.data + (cast(u64, index) * block_size);
-        next_slot := cast(u32*, ptr);
+        pointer := arena.data + (cast(u64, index) * block_size);
+        next_slot := cast(u32*, pointer);
         next_index := *next_slot;
 
         new_head := ((tag + 1) << 32) | cast(u64, next_index);
         if compare_exchange(&arena.free_head, new_head, head) == head {
-            clear_memory(ptr, block_size);
-            return true, ptr;
+            clear_memory(pointer, block_size);
+            return true, pointer;
         }
     }
 
@@ -403,9 +403,9 @@ bool, void* try_fixed_allocation(FixedBlockArena* arena) {
         if index >= arena.size break;
 
         if compare_exchange(&arena.bump_index, index + 1, index) == index {
-            ptr := arena.data + (cast(u64, index) * block_size);
-            clear_memory(ptr, block_size);
-            return true, ptr;
+            pointer := arena.data + (cast(u64, index) * block_size);
+            clear_memory(pointer, block_size);
+            return true, pointer;
         }
     }
 
@@ -481,15 +481,15 @@ u64 get_bin_block_size(u32 bin) #inline {
 }
 
 MemoryBlock* decode_block_id(u32 id) #inline {
-    arena_idx := id >> 22;
+    arena_index := id >> 22;
     offset := cast(u64, id & 0x3FFFFF) << 4;
-    return cast(MemoryBlock*, general_arenas[arena_idx].data + offset);
+    return cast(MemoryBlock*, general_arenas[arena_index].data + offset);
 }
 
 MemoryBlock* pop_free_block(u32 bin) #inline {
-    head_ptr := &general_bin_heads[bin];
+    head_pointer := &general_bin_heads[bin];
     while true {
-        head := *head_ptr;
+        head := *head_pointer;
         id := cast(u32, head & 0xFFFFFFFF);
         if id == BLOCK_EMPTY_ID return null;
 
@@ -498,7 +498,7 @@ MemoryBlock* pop_free_block(u32 bin) #inline {
         next_id := block.next_id;
 
         new_head := ((tag + 1) << 32) | cast(u64, next_id);
-        if compare_exchange(head_ptr, new_head, head) == head {
+        if compare_exchange(head_pointer, new_head, head) == head {
             return block;
         }
     }
@@ -558,17 +558,17 @@ free_memory_block(MemoryBlock* block) {
     }
 
     bin := block.bin;
-    head_ptr := &general_bin_heads[bin];
+    head_pointer := &general_bin_heads[bin];
     id := block.id;
 
     while true {
-        head := *head_ptr;
+        head := *head_pointer;
         old_id := cast(u32, head & 0xFFFFFFFF);
         tag := head >> 32;
 
         block.next_id = old_id;
         new_head := ((tag + 1) << 32) | cast(u64, id);
-        if compare_exchange(head_ptr, new_head, head) == head {
+        if compare_exchange(head_pointer, new_head, head) == head {
             return;
         }
     }

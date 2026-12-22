@@ -729,6 +729,10 @@ bool, u32, u32, string save_buffer(Workspace* workspace, Buffer* buffer) {
 
     defer close_file(file);
 
+    text_buffer_max: u32 = 16384; #const
+    text_buffer: CArray<u8>[text_buffer_max];
+    text_buffer_length: u32 = 0;
+
     line := buffer.lines;
     while line {
         // Trim the whitespace from the current line
@@ -739,7 +743,11 @@ bool, u32, u32, string save_buffer(Workspace* workspace, Buffer* buffer) {
             next_line_with_text := get_next_line_with_text(line);
             if next_line_with_text {
                 while line != next_line_with_text {
-                    write_to_file(file, '\n');
+                    if text_buffer_length >= text_buffer_max {
+                        write_buffer_to_file(file, &text_buffer, text_buffer_length);
+                        text_buffer_length = 0;
+                    }
+                    text_buffer[text_buffer_length++] = '\n';
                     lines_written++;
                     bytes_written++;
                     line = line.next;
@@ -773,21 +781,41 @@ bool, u32, u32, string save_buffer(Workspace* workspace, Buffer* buffer) {
         }
         // Write the line to the file, and go to the next
         else {
-            write_buffer_to_file(file, line.data.data, clamp(line.length, 0, line_buffer_length));
+            head_length: u32 = clamp(line.length, 0, line_buffer_length);
+            if text_buffer_length + head_length > text_buffer_max {
+                write_buffer_to_file(file, &text_buffer, text_buffer_length);
+                text_buffer_length = 0;
+            }
+            memory_copy(&text_buffer[text_buffer_length], line.data.data, head_length);
+            text_buffer_length += head_length;
 
             if line.child {
                 child := line.child;
                 while child {
-                    write_buffer_to_file(file, child.data.data, child.length);
+                    child_length: u32 = cast(u32, child.length);
+                    if text_buffer_length + child_length > text_buffer_max {
+                        write_buffer_to_file(file, &text_buffer, text_buffer_length);
+                        text_buffer_length = 0;
+                    }
+                    memory_copy(&text_buffer[text_buffer_length], child.data.data, child_length);
+                    text_buffer_length += child_length;
                     child = child.next;
                 }
             }
 
-            write_to_file(file, '\n');
+            if text_buffer_length >= text_buffer_max {
+                write_buffer_to_file(file, &text_buffer, text_buffer_length);
+                text_buffer_length = 0;
+            }
+            text_buffer[text_buffer_length++] = '\n';
             lines_written++;
             bytes_written += line.length + 1;
             line = line.next;
         }
+    }
+
+    if text_buffer_length > 0 {
+        write_buffer_to_file(file, &text_buffer, text_buffer_length);
     }
 
     if buffer.on_save != null {
@@ -1770,64 +1798,64 @@ u32 add_text_to_line(BufferWindow* buffer_window, BufferLine* line, string text,
             // Move the existing line chars to the new position in O(L) chunk steps
             remaining := line.length - cursor;
             if remaining > 0 {
-                src_chunk, src_off := locate_line_chunk(line, line.length - 1);
-                dst_chunk, dst_off := locate_line_chunk(line, new_length - 1);
+                source_chunk, source_offset := locate_line_chunk(line, line.length - 1);
+                destination_chunk, destination_offset := locate_line_chunk(line, new_length - 1);
                 while remaining > 0 {
-                    src_avail: u64 = src_off + 1;
-                    dst_avail: u64 = dst_off + 1;
+                    source_available: u64 = source_offset + 1;
+                    destination_available: u64 = destination_offset + 1;
                     step := remaining;
-                    if src_avail < step step = src_avail;
-                    if dst_avail < step step = dst_avail;
+                    if source_available < step step = source_available;
+                    if destination_available < step step = destination_available;
 
-                    src_start := src_off + 1 - step;
-                    dst_start := dst_off + 1 - step;
-                    if src_chunk == dst_chunk {
+                    source_start := source_offset + 1 - step;
+                    destination_start := destination_offset + 1 - step;
+                    if source_chunk == destination_chunk {
                         each k in step {
-                            dst_chunk.data[dst_off - k] = src_chunk.data[src_off - k];
+                            destination_chunk.data[destination_offset - k] = source_chunk.data[source_offset - k];
                         }
                     }
                     else {
-                        memory_copy(dst_chunk.data.data + dst_start, src_chunk.data.data + src_start, step);
+                        memory_copy(destination_chunk.data.data + destination_start, source_chunk.data.data + source_start, step);
                     }
 
                     remaining -= step;
                     if remaining == 0 break;
 
-                    if src_start == 0 {
-                        src_chunk = prev_line_chunk(line, src_chunk);
-                        src_off = line_buffer_length - 1;
+                    if source_start == 0 {
+                        source_chunk = previous_line_chunk(line, source_chunk);
+                        source_offset = line_buffer_length - 1;
                     }
                     else {
-                        src_off = cast(u32, src_start - 1);
+                        source_offset = cast(u32, source_start - 1);
                     }
 
-                    if dst_start == 0 {
-                        dst_chunk = prev_line_chunk(line, dst_chunk);
-                        dst_off = line_buffer_length - 1;
+                    if destination_start == 0 {
+                        destination_chunk = previous_line_chunk(line, destination_chunk);
+                        destination_offset = line_buffer_length - 1;
                     }
                     else {
-                        dst_off = cast(u32, dst_start - 1);
+                        destination_offset = cast(u32, destination_start - 1);
                     }
                 }
             }
 
             // Insert the new text in O(text.length) chunk copies
             text_remaining := text.length;
-            text_pos: u64 = 0;
+            text_position: u64 = 0;
             if text_remaining > 0 {
-                dst_chunk, dst_off := locate_line_chunk(line, cursor);
+                destination_chunk, destination_offset := locate_line_chunk(line, cursor);
                 while text_remaining > 0 {
-                    dst_avail: u64 = line_buffer_length - dst_off;
+                    destination_available: u64 = line_buffer_length - destination_offset;
                     step := text_remaining;
-                    if dst_avail < step step = dst_avail;
+                    if destination_available < step step = destination_available;
 
-                    memory_copy(dst_chunk.data.data + dst_off, text.data + text_pos, step);
-                    text_pos += step;
+                    memory_copy(destination_chunk.data.data + destination_offset, text.data + text_position, step);
+                    text_position += step;
                     text_remaining -= step;
                     if text_remaining == 0 break;
 
-                    dst_chunk = next_line_chunk(line, dst_chunk);
-                    dst_off = 0;
+                    destination_chunk = next_line_chunk(line, destination_chunk);
+                    destination_offset = 0;
                 }
             }
         }
@@ -2456,37 +2484,37 @@ u32 delete_from_line(BufferLine* line, u32 start, u32 end, bool delete_end_curso
 
         if end < line.length {
             remaining := line.length - end;
-            src_chunk, src_off := locate_line_chunk(line, end);
-            dst_chunk, dst_off := locate_line_chunk(line, start);
+            source_chunk, source_offset := locate_line_chunk(line, end);
+            destination_chunk, destination_offset := locate_line_chunk(line, start);
             while remaining > 0 {
-                src_avail: u64 = line_buffer_length - src_off;
-                dst_avail: u64 = line_buffer_length - dst_off;
+                source_available: u64 = line_buffer_length - source_offset;
+                destination_available: u64 = line_buffer_length - destination_offset;
                 step := remaining;
-                if src_avail < step step = src_avail;
-                if dst_avail < step step = dst_avail;
+                if source_available < step step = source_available;
+                if destination_available < step step = destination_available;
 
-                if src_chunk == dst_chunk {
+                if source_chunk == destination_chunk {
                     each k in step {
-                        dst_chunk.data[dst_off + k] = src_chunk.data[src_off + k];
+                        destination_chunk.data[destination_offset + k] = source_chunk.data[source_offset + k];
                     }
                 }
                 else {
-                    memory_copy(dst_chunk.data.data + dst_off, src_chunk.data.data + src_off, step);
+                    memory_copy(destination_chunk.data.data + destination_offset, source_chunk.data.data + source_offset, step);
                 }
 
                 remaining -= step;
                 if remaining == 0 break;
 
-                src_off += cast(u32, step);
-                if src_off >= line_buffer_length {
-                    src_chunk = next_line_chunk(line, src_chunk);
-                    src_off = 0;
+                source_offset += cast(u32, step);
+                if source_offset >= line_buffer_length {
+                    source_chunk = next_line_chunk(line, source_chunk);
+                    source_offset = 0;
                 }
 
-                dst_off += cast(u32, step);
-                if dst_off >= line_buffer_length {
-                    dst_chunk = next_line_chunk(line, dst_chunk);
-                    dst_off = 0;
+                destination_offset += cast(u32, step);
+                if destination_offset >= line_buffer_length {
+                    destination_chunk = next_line_chunk(line, destination_chunk);
+                    destination_offset = 0;
                 }
             }
         }
@@ -4728,14 +4756,14 @@ BufferLine* get_buffer_line(Buffer* buffer, u32 target_line) {
 struct LineCharCursor {
     chunk: BufferLine*;
     chunk_start: u64;
-    chunk_len: u64;
+    chunk_length: u64;
 }
 
 LineCharCursor init_line_char_cursor(BufferLine* line) #inline {
     cursor: LineCharCursor = {
         chunk = line;
         chunk_start = 0;
-        chunk_len = clamp(line.length, 0, line_buffer_length);
+        chunk_length = clamp(line.length, 0, line_buffer_length);
     }
     return cursor;
 }
@@ -4743,18 +4771,18 @@ LineCharCursor init_line_char_cursor(BufferLine* line) #inline {
 u8 get_char_at(LineCharCursor* cursor, BufferLine* line, u64 index) #inline {
     if index >= line.length return 0;
 
-    if index >= cursor.chunk_start && index < cursor.chunk_start + cursor.chunk_len {
+    if index >= cursor.chunk_start && index < cursor.chunk_start + cursor.chunk_length {
         return cursor.chunk.data[index - cursor.chunk_start];
     }
 
     if index < cursor.chunk_start {
         cursor.chunk = line;
         cursor.chunk_start = 0;
-        cursor.chunk_len = clamp(line.length, 0, line_buffer_length);
+        cursor.chunk_length = clamp(line.length, 0, line_buffer_length);
     }
 
-    while index >= cursor.chunk_start + cursor.chunk_len {
-        cursor.chunk_start += cursor.chunk_len;
+    while index >= cursor.chunk_start + cursor.chunk_length {
+        cursor.chunk_start += cursor.chunk_length;
         if cursor.chunk == line {
             cursor.chunk = line.child;
         }
@@ -4762,7 +4790,7 @@ u8 get_char_at(LineCharCursor* cursor, BufferLine* line, u64 index) #inline {
             cursor.chunk = cursor.chunk.next;
         }
         if cursor.chunk == null return 0;
-        cursor.chunk_len = cursor.chunk.length;
+        cursor.chunk_length = cursor.chunk.length;
     }
 
     return cursor.chunk.data[index - cursor.chunk_start];
@@ -4785,7 +4813,7 @@ BufferLine*, u32 locate_line_chunk(BufferLine* line, u64 index) {
     return child, cast(u32, index);
 }
 
-BufferLine* prev_line_chunk(BufferLine* line, BufferLine* chunk) #inline {
+BufferLine* previous_line_chunk(BufferLine* line, BufferLine* chunk) #inline {
     if chunk == line return null;
     if chunk.previous != null return chunk.previous;
     return line;

@@ -454,9 +454,9 @@ load_directory(Workspace* workspace, string path, Directory* parent_directory, A
         return;
     }
 
-    pending_dirs: Array<Directory*>;
-    pending_dirs.data = null;
-    defer if pending_dirs.length free_allocation(pending_dirs.data);
+    pending_directories: Array<Directory*>;
+    pending_directories.data = null;
+    defer if pending_directories.length free_allocation(pending_directories.data);
 
     name: string;
     is_directory: bool;
@@ -469,7 +469,7 @@ load_directory(Workspace* workspace, string path, Directory* parent_directory, A
             if sub_directory.name.length > max_name_length {
                 max_name_length = sub_directory.name.length;
             }
-            array_insert(&pending_dirs, sub_directory, allocate, reallocate);
+            array_insert(&pending_directories, sub_directory, allocate, reallocate);
         }
         else if !ignore_file(name, workspace) {
             add_file_entry(name, parent_directory);
@@ -479,19 +479,19 @@ load_directory(Workspace* workspace, string path, Directory* parent_directory, A
     finish_directory_search(&iterator);
     trigger_window_update();
 
-    if pending_dirs.length {
-        sub_path_buf: Array<u8>[path.length + 1 + max_name_length + 1];
-        memory_copy(sub_path_buf.data, path.data, path.length);
-        sub_path_buf[path.length] = '/';
+    if pending_directories.length {
+        sub_path_buffer: Array<u8>[path.length + 1 + max_name_length + 1];
+        memory_copy(sub_path_buffer.data, path.data, path.length);
+        sub_path_buffer[path.length] = '/';
 
-        each sub_directory in pending_dirs {
+        each sub_directory in pending_directories {
             if cancel_loading_files break;
 
             sub_path_length := path.length + 1 + sub_directory.name.length;
-            memory_copy(sub_path_buf.data + path.length + 1, sub_directory.name.data, sub_directory.name.length);
-            sub_path_buf[sub_path_length] = 0;
+            memory_copy(sub_path_buffer.data + path.length + 1, sub_directory.name.data, sub_directory.name.length);
+            sub_path_buffer[sub_path_length] = 0;
 
-            sub_path: string = { length = sub_path_length; data = sub_path_buf.data; }
+            sub_path: string = { length = sub_path_length; data = sub_path_buffer.data; }
             load_directory(workspace, sub_path, sub_directory, &sub_directory.sub_directories);
         }
     }
@@ -615,11 +615,11 @@ apply_file_filter(string filter) {
         }
     }
     else {
-        lower_filter_buf: Array<u8>[filter.length];
+        lower_filter_buffer: Array<u8>[filter.length];
         each i in filter.length {
-            lower_filter_buf[i] = to_lowercase(filter[i]);
+            lower_filter_buffer[i] = to_lowercase(filter[i]);
         }
-        lower_filter: string = { length = filter.length; data = lower_filter_buf.data; }
+        lower_filter: string = { length = filter.length; data = lower_filter_buffer.data; }
 
         each file in file_entries {
             if file_path_contains_lower(file.name, file.directory, lower_filter) {
@@ -978,9 +978,9 @@ search_directory(Workspace* workspace, string path, Directory* parent_directory,
         return;
     }
 
-    pending_dirs: Array<Directory*>;
-    pending_dirs.data = null;
-    defer if pending_dirs.length free_allocation(pending_dirs.data);
+    pending_directories: Array<Directory*>;
+    pending_directories.data = null;
+    defer if pending_directories.length free_allocation(pending_directories.data);
 
     name: string;
     is_directory: bool;
@@ -993,7 +993,7 @@ search_directory(Workspace* workspace, string path, Directory* parent_directory,
             if sub_directory.name.length > max_name_length {
                 max_name_length = sub_directory.name.length;
             }
-            array_insert(&pending_dirs, sub_directory, allocate, reallocate);
+            array_insert(&pending_directories, sub_directory, allocate, reallocate);
         }
         else if !ignore_file(name, workspace) {
             atomic_increment(&searches_in_progress);
@@ -1004,19 +1004,19 @@ search_directory(Workspace* workspace, string path, Directory* parent_directory,
     finish_directory_search(&iterator);
     trigger_window_update();
 
-    if pending_dirs.length {
-        sub_path_buf: Array<u8>[path.length + 1 + max_name_length + 1];
-        memory_copy(sub_path_buf.data, path.data, path.length);
-        sub_path_buf[path.length] = '/';
+    if pending_directories.length {
+        sub_path_buffer: Array<u8>[path.length + 1 + max_name_length + 1];
+        memory_copy(sub_path_buffer.data, path.data, path.length);
+        sub_path_buffer[path.length] = '/';
 
-        each sub_directory in pending_dirs {
+        each sub_directory in pending_directories {
             if cancel_search break;
 
             sub_path_length := path.length + 1 + sub_directory.name.length;
-            memory_copy(sub_path_buf.data + path.length + 1, sub_directory.name.data, sub_directory.name.length);
-            sub_path_buf[sub_path_length] = 0;
+            memory_copy(sub_path_buffer.data + path.length + 1, sub_directory.name.data, sub_directory.name.length);
+            sub_path_buffer[sub_path_length] = 0;
 
-            sub_path: string = { length = sub_path_length; data = sub_path_buf.data; }
+            sub_path: string = { length = sub_path_length; data = sub_path_buffer.data; }
             search_directory(workspace, sub_path, sub_directory, &sub_directory.sub_directories);
         }
     }
@@ -1103,21 +1103,21 @@ search_file_job(int thread, JobData data) {
     defer if local_matches_heap free_allocation(local_matches.data);
 
     first_char := search_filter[0];
-    filter_len := search_filter.length;
-    file_len := file.length;
+    filter_length := search_filter.length;
+    file_length := file.length;
     max_line_chars := global_font_config.max_chars_per_line;
 
     line_number, column := 1;
     i: u64 = 0;
-    while i < file_len {
+    while i < file_length {
         if cancel_search || search_results.length >= max_search_results break;
 
         char := file[i];
-        if char == first_char && file_len - i >= filter_len {
+        if char == first_char && file_length - i >= filter_length {
             match := true;
             filter_index: u64 = 1;
             file_index := i + 1;
-            while filter_index < filter_len && file_index < file_len {
+            while filter_index < filter_length && file_index < file_length {
                 test_char := file[file_index];
                 filter_char := search_filter[filter_index];
                 if test_char == '\r' {
@@ -1133,9 +1133,9 @@ search_file_job(int thread, JobData data) {
                 }
             }
 
-            if match && filter_index == filter_len {
+            if match && filter_index == filter_length {
                 line_start := i - column + 1;
-                max_length := file_len - line_start;
+                max_length := file_length - line_start;
                 if max_length > max_line_chars {
                     max_length = max_line_chars;
                 }
@@ -1168,10 +1168,10 @@ search_file_job(int thread, JobData data) {
                 if local_match_count >= max_search_results break;
 
                 // Skip to the end of the current line
-                while i < file_len && file[i] != '\n' {
+                while i < file_length && file[i] != '\n' {
                     i++;
                 }
-                if i < file_len {
+                if i < file_length {
                     line_number++;
                     column = 1;
                     i++;
