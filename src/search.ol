@@ -12,7 +12,7 @@ open_files_list() {
 
     files_loaded_pending = false;
     loading_files = true;
-    queue_work(&low_priority_queue, load_files);
+    queue_work(load_files);
 
     start_list_mode("Find Files", get_files, get_total_files, get_file, change_file_filter, draw_file_entry, open_file_to_buffer, cleanup = cleanup_files, loading = &loading_files);
 }
@@ -779,7 +779,7 @@ change_search_filter(string filter) {
         data: JobData;
         data.string = copy_string(filter);
         running_search = true;
-        queue_work(&low_priority_queue, search_text_in_files, data);
+        queue_work(search_text_in_files, data);
     }
 }
 
@@ -1054,7 +1054,7 @@ search_file(string file_name, Directory* parent_directory) {
     data.multiple.value1 = file_name;
     data.multiple.value2 = parent_directory;
 
-    queue_work(&low_priority_queue, search_file_job, data);
+    queue_work(search_file_job, data);
 }
 
 struct LocalSearchMatch {

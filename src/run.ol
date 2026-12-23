@@ -5,7 +5,7 @@ queue_command_to_run(string command) {
 
     data: JobData;
     data.pointer = params;
-    queue_work(&low_priority_queue, run_command, data);
+    queue_work(run_command, data);
 }
 
 bool force_command_to_stop() {

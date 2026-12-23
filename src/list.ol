@@ -256,7 +256,7 @@ draw_list_entries() {
 
             load_entry_data: JobData;
             load_entry_data.pointer = request;
-            queue_work(&low_priority_queue, list.load_entry, load_entry_data);
+            queue_work(list.load_entry, load_entry_data);
         }
     }
 

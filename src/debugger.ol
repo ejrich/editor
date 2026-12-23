@@ -457,8 +457,10 @@ bool handle_debugger_press(PressState state, KeyCode code, ModCode mod, string c
                         workspace.debugger_data.wait_for_full_output = true;
                         send_command_to_debugger(workspace, command);
 
-                        while workspace.debugger_data.parse_status != DebuggerParseStatus.None {}
-                        if workspace.debugger_data.set_variable_error {
+                        if !wait_for_debugger_parse(workspace) {
+                            workspace.debugger_data.set_variable_error = false;
+                        }
+                        else if workspace.debugger_data.set_variable_error {
                             workspace.debugger_data.set_variable_error = false;
                         }
                         else {
@@ -728,9 +730,7 @@ start_or_continue_debugger() {
             threads = { length = 0; }
         }
 
-        data: JobData;
-        data.pointer = workspace;
-        queue_work(&low_priority_queue, debugger_thread, data);
+        create_thread(debugger_thread, workspace);
     }
 }
 
@@ -742,7 +742,7 @@ bool stop_debugger() {
 
     data: JobData;
     data.pointer = workspace;
-    queue_work(&low_priority_queue, exit_debugger, data);
+    queue_work(exit_debugger, data);
     return true;
 }
 
@@ -1277,8 +1277,13 @@ float, float, u32, u32, u16 draw_debug_value(Workspace* workspace, DebugValue* v
     return x, y, line_index, available_lines, i;
 }
 
-debugger_thread(int thread, JobData data) {
-    workspace: Workspace* = data.pointer;
+void* debugger_thread(void* data) {
+    workspace := cast(Workspace*, data);
+    defer {
+        workspace.debugger_data.parse_status = DebuggerParseStatus.None;
+        workspace.debugger_data.running = false;
+        trigger_window_update();
+    }
 
     clear_debugger_buffer_window(workspace);
 
@@ -1318,7 +1323,7 @@ debugger_thread(int thread, JobData data) {
 
     if !workspace.debugger_data.started {
         workspace.debugger_data.failed_to_start = true;
-        return;
+        return null;
     }
 
     buf: CArray<u8>[16000];
@@ -1379,6 +1384,7 @@ debugger_thread(int thread, JobData data) {
     workspace.debugger_data.exited = true;
 
     log("lldb exited with code %\n", workspace.debugger_data.exit_code);
+    return null;
 }
 
 exit_debugger(int thread, JobData data) {
@@ -1573,15 +1579,6 @@ bool parse_debugger_output(Workspace* workspace, string text) {
                         }
                     }
 
-                    file_found := false;
-                    each buffer, i in workspace.buffers {
-                        if buffer.relative_path == file {
-                            workspace.debugger_data.paused_file_index = i;
-                            file_found = true;
-                            break;
-                        }
-                    }
-
                     line := 0;
                     each i in line_number.length {
                         char := line_number[i];
@@ -1593,18 +1590,27 @@ bool parse_debugger_output(Workspace* workspace, string text) {
                             break;
                         }
                     }
-                    workspace.debugger_data.paused_line = line;
+
+                    semaphore_release(&workspace.debugger_data.data_mutex);
+
+                    paused_file_index := -1;
+                    semaphore_wait(&workspace.buffers_mutex);
+                    each buffer, i in workspace.buffers {
+                        if buffer.relative_path == file {
+                            paused_file_index = i;
+                            break;
+                        }
+                    }
 
                     buffer_window: BufferWindow*;
-                    semaphore_wait(&workspace.buffers_mutex);
-                    if file_found {
-                        buffer_window = open_buffer_index(workspace, workspace.debugger_data.paused_file_index);
+                    if paused_file_index >= 0 {
+                        buffer_window = open_buffer_index(workspace, paused_file_index);
                     }
                     else {
                         buffer_index := get_or_open_file_buffer(workspace, file, file, true, false, true);
                         if buffer_index >= 0 {
                             buffer_window = open_buffer_index(workspace, buffer_index);
-                            workspace.debugger_data.paused_file_index = buffer_index;
+                            paused_file_index = buffer_index;
                         }
                     }
 
@@ -1613,6 +1619,10 @@ bool parse_debugger_output(Workspace* workspace, string text) {
                         adjust_start_line(buffer_window);
                     }
                     semaphore_release(&workspace.buffers_mutex);
+
+                    semaphore_wait(&workspace.debugger_data.data_mutex);
+                    workspace.debugger_data.paused_file_index = paused_file_index;
+                    workspace.debugger_data.paused_line = line;
                 }
             }
 
@@ -2361,7 +2371,7 @@ trigger_load_watches(Workspace* workspace) {
     if !workspace.debugger_data.command_executing {
         data: JobData;
         data.pointer = workspace;
-        queue_work(&low_priority_queue, load_watches, data);
+        queue_work(load_watches, data);
     }
 }
 
@@ -2369,7 +2379,7 @@ load_watches(int thread, JobData data) {
     workspace: Workspace* = data.pointer;
 
     i := 0;
-    while true {
+    while workspace.debugger_data.running && !workspace.debugger_data.exited {
         expression: string;
         semaphore_wait(&workspace.debugger_data.data_mutex);
         if i < workspace.debugger_data.watches.length {
@@ -2403,7 +2413,19 @@ evaluate_expression(Workspace* workspace, string expression) {
     command := temp_string("dwim-print -A -D 1000 -- ", expression, "\n");
     send_command_to_debugger(workspace, command);
 
-    while workspace.debugger_data.parse_status != DebuggerParseStatus.None {}
+    wait_for_debugger_parse(workspace);
+}
+
+bool wait_for_debugger_parse(Workspace* workspace) {
+    while workspace.debugger_data.parse_status != DebuggerParseStatus.None {
+        if !workspace.debugger_data.running || workspace.debugger_data.exited {
+            workspace.debugger_data.parse_status = DebuggerParseStatus.None;
+            return false;
+        }
+        sleep(1);
+    }
+
+    return true;
 }
 
 add_to_debugger_buffer(Workspace* workspace, string text) {

@@ -42,7 +42,7 @@ source_control_status() {
         }
         loading_status = true;
 
-        queue_work(&low_priority_queue, load_status);
+        queue_work(load_status);
         start_list_mode(list_title, get_status_entries, get_total_status_entries, load_diff, change_filter, draw_status, open_status_file, change_status, loading = &loading_status);
     }
 }

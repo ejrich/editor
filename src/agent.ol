@@ -3,7 +3,7 @@
 #import "tools.ol"
 
 init_agent() {
-    queue_work(&low_priority_queue, load_models_job);
+    queue_work(load_models_job);
 }
 
 deinit_agent() {
@@ -162,7 +162,7 @@ bool send_agent_buffer_message() {
         value1 = message;
         value2 = workspace;
     }
-    queue_work(&low_priority_queue, send_agent_message, data);
+    queue_work(send_agent_message, data);
 
     return true;
 }

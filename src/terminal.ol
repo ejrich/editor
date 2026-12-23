@@ -508,7 +508,7 @@ handle_command(Workspace* workspace) {
     else {
         data: JobData;
         data.pointer = workspace;
-        queue_work(&low_priority_queue, execute_terminal_command, data);
+        queue_work(execute_terminal_command, data);
     }
 }
 

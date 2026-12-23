@@ -992,7 +992,7 @@ FontTexture* load_font_texture(u32 size) {
         if compare_exchange(&font.font_texture_start, new_font_texture, null) == null {
             data: JobData;
             data.pointer = new_font_texture;
-            queue_work(&low_priority_queue, load_font_texture_job, data);
+            queue_work(load_font_texture_job, data);
             return null;
         }
 
@@ -1015,7 +1015,7 @@ FontTexture* load_font_texture(u32 size) {
             if compare_exchange(&font_texture.next, new_font_texture, null) == null {
                 data: JobData;
                 data.pointer = new_font_texture;
-                queue_work(&low_priority_queue, load_font_texture_job, data);
+                queue_work(load_font_texture_job, data);
                 return null;
             }
 

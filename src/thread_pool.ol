@@ -4,33 +4,19 @@
 init_thread_pool() {
     thread_count = get_processors();
     if thread_count < 2 thread_count = 2;
-    max_thread_count := thread_count - 1;
+    worker_thread_count := thread_count - 1;
 
-    low_priority_count := max_thread_count / 2;
-    high_priority_count := max_thread_count - low_priority_count;
-
-    // For very low core count systems, allocate at least one thread to the low priority queue
-    // and use the main thread to handle the high priority queue
-    if max_thread_count <= 1 {
-        high_priority_count = 0;
-        low_priority_count = 1;
-    }
-
-    init_work_queue(&high_priority_queue, high_priority_count);
-    init_work_queue(&low_priority_queue, low_priority_count);
+    init_work_queue(&work_queue, worker_thread_count);
 }
 
 struct WorkQueue {
     start: u64;
     end: u64;
-    count: u64;
-    completed: u64;
     semaphore: Semaphore;
     entries: Array<QueueItem>[queue_size];
 }
 
-high_priority_queue: WorkQueue;
-low_priority_queue: WorkQueue;
+work_queue: WorkQueue;
 
 union JobData {
     byte: u8;
@@ -53,25 +39,24 @@ struct JobDataMultiple {
 
 interface Callback(int index, JobData data)
 
-queue_work(WorkQueue* queue, Callback callback) {
+queue_work(Callback callback) {
     data: JobData;
-    queue_work(queue, callback, data);
+    queue_work(callback, data);
 }
 
-queue_work(WorkQueue* queue, Callback callback, JobData data) {
+queue_work(Callback callback, JobData data) {
     while true {
-        position := queue.end;
-        entry := &queue.entries[position & queue_mask];
+        position := work_queue.end;
+        entry := &work_queue.entries[position & queue_mask];
         sequence := entry.sequence;
         difference := cast(s64, sequence) - cast(s64, position);
 
         if difference == 0 {
-            if compare_exchange(&queue.end, position + 1, position) == position {
+            if compare_exchange(&work_queue.end, position + 1, position) == position {
                 entry.callback = callback;
                 entry.data = data;
-                atomic_increment(&queue.count);
                 compare_exchange(&entry.sequence, position + 1, position);
-                semaphore_release(&queue.semaphore);
+                semaphore_release(&work_queue.semaphore);
                 return;
             }
         }
@@ -81,12 +66,12 @@ queue_work(WorkQueue* queue, Callback callback, JobData data) {
     }
 }
 
-complete_work(WorkQueue* queue) {
-    while queue.completed < queue.count
-        execute_queued_item(queue, 0);
-
-    queue.completed = 0;
-    queue.count = 0;
+complete_work(u32* remaining, int thread_index = 0) {
+    while *remaining > 0 {
+        if execute_queued_item(&work_queue, thread_index) {
+            sleep(1);
+        }
+    }
 }
 
 thread_count: int;
@@ -111,12 +96,12 @@ init_work_queue(WorkQueue* queue, int thread_count) {
 }
 
 void* thread_worker(void* queue) {
-    work_queue := cast(WorkQueue*, queue);
+    queue_pointer := cast(WorkQueue*, queue);
     index := atomic_increment(&thread_index);
 
     while true {
-        if execute_queued_item(work_queue, index) {
-            semaphore_wait(&work_queue.semaphore);
+        if execute_queued_item(queue_pointer, index) {
+            semaphore_wait(&queue_pointer.semaphore);
         }
     }
     return null;
@@ -145,8 +130,6 @@ bool execute_queued_item(WorkQueue* queue, int thread_index) {
                 compare_exchange(&entry.sequence, position + queue_size, position + 1);
 
                 callback(thread_index, data);
-                atomic_increment(&queue.completed);
-
                 return false;
             }
         }
