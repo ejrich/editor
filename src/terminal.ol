@@ -460,7 +460,7 @@ handle_command(Workspace* workspace) {
     add_new_line(&workspace.terminal_data.buffer_window, &workspace.terminal_data.buffer, workspace.terminal_data.command_line, false, false);
     calculate_line_digits(&workspace.terminal_data.buffer);
     workspace.terminal_data.buffer_window = {
-        line = workspace.terminal_data.buffer_window.line + 1;
+        line = workspace.terminal_data.buffer.line_count - 1;
         cursor = 0;
     }
     adjust_start_line(&workspace.terminal_data.buffer_window);
