@@ -284,6 +284,17 @@ string, bool toggle_thinking_command() {
     return empty_string, false;
 }
 
+[command, clear]
+string, bool clear_agent_command() {
+    workspace := get_workspace();
+    if workspace.agent_data.buffer.read_only {
+        return "Unable to clear agent while a request is in progress", false;
+    }
+
+    reset_agent_data(workspace);
+    return empty_string, false;
+}
+
 start_command_mode() {
     clear_buffer(CommandMode.Command);
 }

@@ -4430,6 +4430,7 @@ clear_buffer_and_window(Buffer* buffer, BufferWindow* buffer_window) {
     else if buffer.line_count == 1 {
         free_child_lines(buffer.lines.child);
         buffer.lines.length = 0;
+        buffer.lines.flags = BufferLineFlags.None;
         buffer.lines.child = null;
         buffer.last_line = buffer.lines;
     }

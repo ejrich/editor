@@ -91,6 +91,11 @@ reset_agent_data(Workspace* workspace) {
         workspace.agent_data.previous_response_id = empty_string;
     }
 
+    if !string_is_empty(workspace.agent_data.title) {
+        free_allocation(workspace.agent_data.title.data);
+        workspace.agent_data.title = empty_string;
+    }
+
     if workspace.agent_data.messages.length {
         each message in workspace.agent_data.messages {
             if !string_is_empty(message.text) {
@@ -102,8 +107,16 @@ reset_agent_data(Workspace* workspace) {
         workspace.agent_data.messages.data = null;
     }
 
-    workspace.agent_data.context = 0;
-    workspace.agent_data.status = AgentStatus.Ready;
+    workspace.agent_data = {
+        context = 0;
+        status = AgentStatus.Ready;
+        buffer = {
+            write_start_line = 0;
+            read_only = false;
+        }
+    }
+    clear_buffer_changes(&workspace.agent_data.buffer);
+    clear_buffer_and_window(&workspace.agent_data.buffer, &workspace.agent_data.buffer_window);
 }
 
 enum AgentStatus {
@@ -1006,7 +1019,7 @@ string generate_session_id() {
 
     return format_string("%-%-%-%-%", allocate,
         uint_format(a, 16, 8),
-        uint_format(b >> 16, 16, 4),
+        uint_format((b >> 16) & 0xFFFF, 16, 4),
         uint_format((b & 0x0FFF) | 0x4000, 16, 4),
         uint_format(((c >> 16) & 0x3FFF) | 0x8000, 16, 4),
         uint_format((cast(u64, c & 0xFFFF) << 32) | cast(u64, d), 16, 12));
