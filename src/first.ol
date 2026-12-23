@@ -680,17 +680,11 @@ string, bool __%(Workspace* workspace, string args) {
     length := start.length + tool.name.length;
     description := "\";description=\""; #const
     length += description.length + tool_description.length;
-    parameters := "\";strict=true;parameters="; #const
+    parameters := "\";parameters="; #const
     length += parameters.length;
 
     parameters_schema := build_json_schema(arguments_type);
     length += parameters_schema.length;
-
-    output_schema_field := "output_schema="; #const
-    length += output_schema_field.length;
-
-    output_schema := build_json_schema(output_type);
-    length += output_schema.length;
 
     end := "},"; #const
     length += end.length;
@@ -705,9 +699,6 @@ string, bool __%(Workspace* workspace, string args) {
 
     insert_string(tool_schema, &i, parameters);
     insert_string(tool_schema, &i, parameters_schema);
-
-    insert_string(tool_schema, &i, output_schema_field);
-    insert_string(tool_schema, &i, output_schema);
 
     insert_string(tool_schema, &i, end);
 

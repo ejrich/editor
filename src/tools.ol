@@ -2,9 +2,7 @@ struct ToolSchema {
     type: ToolSchemaType;
     name: string;
     description: string;
-    strict: bool;
     parameters: JsonSchema;
-    output_schema: JsonSchema;
 }
 
 enum ToolSchemaType {
