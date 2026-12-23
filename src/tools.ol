@@ -19,6 +19,28 @@ struct Tool {
 tools: Array<Tool>;
 tool_schemas: Array<ToolSchema>;
 
+struct SetTitleArguments {
+    ["The title of the session"]
+    title: string;
+}
+
+struct SetTitleOutput {
+    ["If the title was able to be set"]
+    success: bool;
+    ["Error message if unable to set the title"]
+    error: string;
+}
+
+[tool, "Sets the title of the agent session"]
+string, bool set_title(Workspace* workspace, SetTitleArguments args, SetTitleOutput output) {
+    if !string_is_empty(workspace.agent_data.title) {
+        free_allocation(workspace.agent_data.title.data);
+    }
+
+    workspace.agent_data.title = copy_string(args.title);
+    return "{\"success\":true}", false;
+}
+
 struct ReadFileArguments {
     ["The path of the file to read"]
     file: string;

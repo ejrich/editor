@@ -53,6 +53,7 @@ struct AgentData {
     display_thinking: bool;
     session_id: string;
     previous_response_id: string;
+    title: string;
     messages: Array<AgentMessage>;
     context: u32;
     cancel: bool;
@@ -64,6 +65,7 @@ struct AgentState {
     type: AgentType;
     model: string;
     last_response_id: string;
+    title: string;
     messages: Array<AgentMessage>;
 }
 
@@ -829,12 +831,13 @@ enum GoogleInteractionDeltaType {
     thought_signature;
     function_call;
     arguments;
+    arguments_delta;
 }
 
 #private
 
 // Agent functions
-agent_system_instructions := "Do not use latex in the output and make the output text easy to read without formatting."; #const
+agent_system_instructions := "Do not use latex in the output and make the output text easy to read without formatting. Call the set_title function after the first user message and whenever the topic of the conversation changes."; #const
 
 struct FunctionCall {
     name: string;
@@ -860,6 +863,7 @@ struct AgentResponseState {
     pending_call_id: string;
     pending_call_arguments: Array<u8>;
     pending_call_arguments_length: u64;
+    pending_call_completed: bool;
 
     // Message state
     pending_message_type: AgentMessageType;
@@ -899,6 +903,7 @@ reset_response_state(AgentResponseState* state) {
         state.pending_call_arguments.data = null;
     }
     state.pending_call_arguments_length = 0;
+    state.pending_call_completed = false;
 
     if state.pending_message.length {
         free_allocation(state.pending_message.data);
@@ -967,6 +972,7 @@ save_agent_state(Workspace* workspace) {
         type = model_settings.type;
         model = model.name;
         last_response_id = workspace.agent_data.previous_response_id;
+        title = workspace.agent_data.title;
         messages = workspace.agent_data.messages;
     }
 
@@ -1758,6 +1764,10 @@ parse_google_stream_chunk(Workspace* workspace, string chunk, AgentResponseState
                         state.pending_call_name = event_data.step.name;
                         state.pending_call_id = call_id;
                         state.pending_call_arguments_length = 0;
+                        state.pending_call_completed = false;
+                        if !string_is_empty(event_data.step.arguments) {
+                            append_pending_arguments(state, event_data.step.arguments);
+                        }
                     }
                 }
                 case GoogleInteractionEvent.ContentStart; {
@@ -1771,6 +1781,10 @@ parse_google_stream_chunk(Workspace* workspace, string chunk, AgentResponseState
                         state.pending_call_name = event_data.content.name;
                         state.pending_call_id = call_id;
                         state.pending_call_arguments_length = 0;
+                        state.pending_call_completed = false;
+                        if !string_is_empty(event_data.content.arguments) {
+                            append_pending_arguments(state, event_data.content.arguments);
+                        }
                     }
                 }
                 case GoogleInteractionEvent.StepDelta;
@@ -1822,6 +1836,7 @@ parse_google_stream_chunk(Workspace* workspace, string chunk, AgentResponseState
                                 }
                                 array_insert(&state.function_calls, function_call, allocate, reallocate);
                                 state.pending_call_arguments_length = 0;
+                                state.pending_call_completed = true;
                             }
                             else {
                                 if !string_is_empty(event_data.delta.name) {
@@ -1843,7 +1858,8 @@ parse_google_stream_chunk(Workspace* workspace, string chunk, AgentResponseState
                                 }
                             }
                         }
-                        case GoogleInteractionDeltaType.arguments; {
+                        case GoogleInteractionDeltaType.arguments;
+                        case GoogleInteractionDeltaType.arguments_delta; {
                             if !string_is_empty(event_data.delta.partial_arguments) {
                                 append_pending_arguments(state, event_data.delta.partial_arguments);
                             }
@@ -1869,7 +1885,10 @@ parse_google_stream_chunk(Workspace* workspace, string chunk, AgentResponseState
                         event_data.content.type == GoogleInteractionContentType.function_call ||
                         !string_is_empty(state.pending_call_name);
 
-                    if is_function_call {
+                    if state.pending_call_completed {
+                        state.pending_call_completed = false;
+                    }
+                    else if is_function_call {
                         name := state.pending_call_name;
                         call_id := state.pending_call_id;
                         state.pending_call_name = empty_string;
@@ -1889,29 +1908,34 @@ parse_google_stream_chunk(Workspace* workspace, string chunk, AgentResponseState
                             allocate_strings(&name, &call_id);
                         }
 
-                        arguments: string;
-                        if !string_is_empty(event_data.step.arguments) {
-                            arguments = event_data.step.arguments;
-                        }
-                        else if !string_is_empty(event_data.content.arguments) {
-                            arguments = event_data.content.arguments;
-                        }
-                        else if state.pending_call_arguments_length {
-                            arguments = { length = state.pending_call_arguments_length; data = state.pending_call_arguments.data; }
+                        if !string_is_empty(name) {
+                            arguments: string;
+                            if !string_is_empty(event_data.step.arguments) {
+                                arguments = event_data.step.arguments;
+                            }
+                            else if !string_is_empty(event_data.content.arguments) {
+                                arguments = event_data.content.arguments;
+                            }
+                            else if state.pending_call_arguments_length {
+                                arguments = { length = state.pending_call_arguments_length; data = state.pending_call_arguments.data; }
+                            }
+                            else {
+                                arguments = "{}";
+                            }
+
+                            allocate_strings(&arguments);
+                            state.pending_call_arguments_length = 0;
+
+                            function_call: FunctionCall = {
+                                name = name;
+                                call_id = call_id;
+                                arguments = arguments;
+                            }
+                            array_insert(&state.function_calls, function_call, allocate, reallocate);
                         }
                         else {
-                            arguments = "{}";
+                            state.pending_call_arguments_length = 0;
                         }
-
-                        allocate_strings(&arguments);
-                        state.pending_call_arguments_length = 0;
-
-                        function_call: FunctionCall = {
-                            name = name;
-                            call_id = call_id;
-                            arguments = arguments;
-                        }
-                        array_insert(&state.function_calls, function_call, allocate, reallocate);
                     }
                 }
                 case GoogleInteractionEvent.InteractionComplete;

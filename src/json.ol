@@ -352,6 +352,7 @@ u64 parse_json(string text, u64 i, void* pointer, StructTypeInfo* type) {
         }
         else if char == '}' {
             if in_object {
+                i++;
                 break;
             }
         }
@@ -442,6 +443,7 @@ u64 parse_json(string text, u64 i, void* pointer, StructTypeInfo* type) {
 
         // Check for end of object after parsing
         if in_object && i < text.length && text[i] == '}' {
+            i++;
             break;
         }
 
@@ -619,6 +621,7 @@ u64 parse_json_value(string text, u64 i, void* pointer, TypeInfo* type_info) {
 
                         memory_copy(data + element_type.size * length, element_buffer.data, element_buffer.length);
                         length++;
+                        continue;
                     }
 
                     i++;
