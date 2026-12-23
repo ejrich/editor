@@ -120,7 +120,9 @@ pending_status_entries: Array<ListEntry>;
 
 free_status_entry_array(Array<ListEntry>* entries) {
     each entry in *entries {
-        free_allocation(entry.name.data);
+        if entry.name.length > 0 {
+            free_allocation(entry.name.data);
+        }
     }
     free_allocation(entries.data);
     entries.length = 0;
@@ -161,6 +163,7 @@ load_status(int index, JobData data) {
     }
 
     new_entries: Array<ListEntry>;
+    new_entries.data = null;
     if result_count > 0 {
         array_resize(&new_entries, result_count, allocate);
     }
@@ -229,7 +232,7 @@ string, u32 line_to_entry(BufferLine* line, int status_index) {
         data = line.data.data;
     }
 
-    file: string;
+    file := empty_string;
     status: u32;
     workspace := get_workspace();
     switch workspace.local_settings.source_control {
@@ -298,7 +301,7 @@ load_diff(int thread, JobData data) {
     defer free_allocation(request);
 
     key := request.key;
-    file: string;
+    file := empty_string;
     semaphore_wait(&status_mutex);
     if key >= 0 && key < status_entries.length {
         file = copy_string(status_entries[key].name);
