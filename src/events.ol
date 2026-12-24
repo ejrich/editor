@@ -9,6 +9,7 @@ handle_window_resize() {
 
 handle_key_event(PressState state, KeyCode code, ModCode mod, string char) {
     // log("Key % is % with mod %!\n", code, state, mod);
+    if code == KeyCode.Unhandled return;
 
     if state & PressState.Down {
         if edit_mode == EditMode.Insert || edit_mode == EditMode.BlockInsert {

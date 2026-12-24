@@ -83,6 +83,8 @@ write_keybinds() {
 }
 
 bool handle_keybind_event(KeyCode code, ModCode mod, bool list_only = false) {
+    if code == KeyCode.Unhandled return false;
+
     code_value := cast(int, code);
     mod_value := (cast(int, mod) << 9) | code_value;
 
@@ -200,6 +202,12 @@ parse_keybinds_file(string keybinds_file) {
                 continue;
             }
 
+            if value == "Unhandled" {
+                line++;
+                i++;
+                continue;
+            }
+
             valid, lookup_index := parse_keybind_value(value);
 
             if valid {
@@ -240,7 +248,11 @@ bool, u32 parse_keybind_value(string value) {
     value.length -= start;
     value.data = value.data + start;
     valid, code := get_enum_value<KeyCode>(value);
-    return valid, (cast(u32, mod) << 9) | cast(u32, code);
+    if !valid || code == KeyCode.Unhandled {
+        return false, 0;
+    }
+
+    return true, (cast(u32, mod) << 9) | cast(u32, code);
 }
 
 interface KeybindHandler(ModCode mod)

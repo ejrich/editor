@@ -3,6 +3,7 @@
 #import "tools.ol"
 
 init_agent() {
+    create_semaphore(&sessions_mutex, initial_value = 1);
     queue_work(load_models_job);
 }
 
@@ -38,6 +39,16 @@ struct AgentModel {
 open_models_list() {
     change_model_filter(empty_string);
     start_list_mode("Models", get_models, get_model_count, null, change_model_filter, null, select_model);
+}
+
+open_sessions_list() {
+    load_sessions_list();
+    change_session_filter(empty_string);
+    start_list_mode("Sessions", get_sessions, get_session_count, load_session_preview, change_session_filter, null, select_session, cleanup = cleanup_sessions);
+}
+
+bool is_agent_request_in_progress(Workspace* workspace) {
+    return workspace.agent_data.buffer.read_only;
 }
 
 struct AgentData {
@@ -1778,9 +1789,6 @@ parse_google_stream_chunk(Workspace* workspace, string chunk, AgentResponseState
                         state.pending_call_id = call_id;
                         state.pending_call_arguments_length = 0;
                         state.pending_call_completed = false;
-                        if !string_is_empty(event_data.step.arguments) {
-                            append_pending_arguments(state, event_data.step.arguments);
-                        }
                     }
                 }
                 case GoogleInteractionEvent.ContentStart; {
@@ -1795,9 +1803,6 @@ parse_google_stream_chunk(Workspace* workspace, string chunk, AgentResponseState
                         state.pending_call_id = call_id;
                         state.pending_call_arguments_length = 0;
                         state.pending_call_completed = false;
-                        if !string_is_empty(event_data.content.arguments) {
-                            append_pending_arguments(state, event_data.content.arguments);
-                        }
                     }
                 }
                 case GoogleInteractionEvent.StepDelta;
@@ -2228,6 +2233,313 @@ select_model(int key) {
 model_entries: Array<ListEntry>;
 model_entries_reserved := 0;
 model_entries_block_size := 10; #const
+
+
+// Sessions
+struct AgentSessionEntry {
+    session_id: string;
+    file_path: string;
+    title: string;
+}
+
+sessions_mutex: Semaphore;
+session_list_entries: Array<AgentSessionEntry>;
+session_entries: Array<ListEntry>;
+session_entries_reserved := 0;
+session_entries_block_size := 10; #const
+
+clear_session_list_entries() {
+    if session_list_entries.length {
+        each session in session_list_entries {
+            if !string_is_empty(session.session_id) {
+                free_allocation(session.session_id.data);
+            }
+            if !string_is_empty(session.file_path) {
+                free_allocation(session.file_path.data);
+            }
+            if !string_is_empty(session.title) {
+                free_allocation(session.title.data);
+            }
+        }
+
+        free_allocation(session_list_entries.data);
+        session_list_entries.length = 0;
+        session_list_entries.data = null;
+    }
+}
+
+load_sessions_list() {
+    workspace := get_workspace();
+    directory_name := sanitize_directory_name(workspace.directory);
+    sessions_directory := temp_string(home_directory, "/Documents/", application_name, "/agent/", directory_name);
+
+    semaphore_wait(&sessions_mutex);
+    defer semaphore_release(&sessions_mutex);
+
+    clear_session_list_entries();
+
+    iterator: DirectoryIterator;
+    if !start_directory_search(&iterator, sessions_directory) return;
+    defer finish_directory_search(&iterator);
+
+    file_name: string;
+    is_directory: bool;
+
+    while get_next_directory_entry(&iterator, &file_name, &is_directory) {
+        if is_directory || file_name == "." || file_name == ".." continue;
+
+        file_path := temp_string(sessions_directory, "/", file_name);
+        found, file_contents := read_file(file_path, allocate);
+        if !found continue;
+
+        if string_is_empty(file_contents) || file_contents[0] != '{' {
+            if file_contents.data != null {
+                free_allocation(file_contents.data);
+            }
+            continue;
+        }
+
+        // TODO Don't use json
+        state := parse_json<AgentState>(file_contents);
+
+        title := state.title;
+        if string_is_empty(title) {
+            title = file_name;
+        }
+
+        allocated_file_path := file_path;
+        allocate_strings(&allocated_file_path);
+
+        entry: AgentSessionEntry = {
+            session_id = copy_string(file_name);
+            file_path = allocated_file_path;
+            title = copy_string(title);
+        }
+
+        if state.messages.length {
+            free_allocation(state.messages.data);
+        }
+        free_allocation(file_contents.data);
+
+        array_insert(&session_list_entries, entry, allocate, reallocate);
+    }
+
+    if !string_is_empty(workspace.agent_data.session_id) {
+        each session, i in session_list_entries {
+            if session.session_id == workspace.agent_data.session_id {
+                if i > 0 {
+                    current_session := session;
+                    j := i;
+                    while j > 0 {
+                        session_list_entries[j] = session_list_entries[j - 1];
+                        j--;
+                    }
+                    session_list_entries[0] = current_session;
+                }
+                break;
+            }
+        }
+    }
+}
+
+Array<ListEntry> get_sessions() {
+    return session_entries;
+}
+
+int get_session_count() {
+    return session_list_entries.length;
+}
+
+change_session_filter(string filter) {
+    if session_list_entries.length > session_entries_reserved {
+        while session_entries_reserved < session_list_entries.length {
+            session_entries_reserved += session_entries_block_size;
+        }
+
+        reallocate_array(&session_entries, session_entries_reserved);
+    }
+
+    if string_is_empty(filter) {
+        session_entries.length = session_list_entries.length;
+        each session, i in session_list_entries {
+            session_entries[i] = {
+                key = i;
+                name = session.title;
+            }
+        }
+    }
+    else {
+        session_entries.length = 0;
+        each session, i in session_list_entries {
+            if string_contains(session.title, filter, false) {
+                session_entries[session_entries.length++] = {
+                    key = i;
+                    name = session.title;
+                }
+            }
+        }
+    }
+}
+
+populate_agent_buffer_from_messages(Buffer* buffer, Array<AgentMessage> messages, bool include_trailing_prompt) {
+    each message, i in messages {
+        flags := BufferLineFlags.None;
+        switch message.type {
+            case AgentMessageType.User;     flags = BufferLineFlags.Message;
+            case AgentMessageType.Thinking; flags = BufferLineFlags.Thinking;
+            case AgentMessageType.Response; flags = BufferLineFlags.None;
+        }
+
+        add_text_to_end_of_buffer(buffer, message.text, false, flags);
+
+        is_last := i == messages.length - 1;
+        if !is_last || include_trailing_prompt {
+            end_line := get_buffer_line(buffer, buffer.line_count - 1);
+            if end_line.length > 0 {
+                end_line = add_new_line(null, buffer, end_line, false, false);
+                add_new_line(null, buffer, end_line, false, false);
+            }
+            else if end_line.previous != null && end_line.previous.length > 0 {
+                end_line.flags = BufferLineFlags.None;
+                add_new_line(null, buffer, end_line, false, false);
+            }
+        }
+    }
+
+    calculate_line_digits(buffer);
+}
+
+load_session_preview(int thread, JobData data) {
+    request := cast(SelectedEntryRequest*, data.pointer);
+    defer free_allocation(request);
+
+    file_path := empty_string;
+    semaphore_wait(&sessions_mutex);
+    if request.key >= 0 && request.key < session_list_entries.length {
+        file_path = session_list_entries[request.key].file_path;
+        allocate_strings(true, &file_path);
+    }
+    semaphore_release(&sessions_mutex);
+
+    if string_is_empty(file_path) return;
+    defer free_allocation(file_path.data);
+
+    found, file_contents := read_file(file_path, allocate);
+    if !found return;
+    defer free_allocation(file_contents.data);
+
+    if string_is_empty(file_contents) || file_contents[0] != '{' return;
+
+    // TODO Remove json
+    state := parse_json<AgentState>(file_contents);
+    defer {
+        if state.messages.length {
+            free_allocation(state.messages.data);
+        }
+    }
+
+    preview_buffer := new<Buffer>();
+    preview_buffer.read_only = true;
+    preview_buffer.line_count = 1;
+    preview_buffer.line_count_digits = 1;
+    preview_buffer.lines = allocate_line();
+    preview_buffer.last_line = preview_buffer.lines;
+
+    populate_agent_buffer_from_messages(preview_buffer, state.messages, false);
+
+    set_pending_selected_entry(request.request_id, preview_buffer, true);
+}
+
+select_session(int key) {
+    workspace := get_workspace();
+    if is_agent_request_in_progress(workspace) return;
+
+    session_id := empty_string;
+    file_path := empty_string;
+    semaphore_wait(&sessions_mutex);
+    if key >= 0 && key < session_list_entries.length {
+        session_id = copy_string(session_list_entries[key].session_id);
+        file_path = session_list_entries[key].file_path;
+        allocate_strings(&file_path);
+    }
+    semaphore_release(&sessions_mutex);
+
+    if string_is_empty(file_path) {
+        if !string_is_empty(session_id) free_allocation(session_id.data);
+        return;
+    }
+    defer free_allocation(file_path.data);
+
+    found, file_contents := read_file(file_path, allocate);
+    if !found {
+        free_allocation(session_id.data);
+        return;
+    }
+    defer free_allocation(file_contents.data);
+
+    if string_is_empty(file_contents) || file_contents[0] != '{' {
+        free_allocation(session_id.data);
+        return;
+    }
+
+    // TODO Remove json
+    state := parse_json<AgentState>(file_contents);
+    defer {
+        if state.messages.length {
+            free_allocation(state.messages.data);
+        }
+    }
+
+    reset_agent_data(workspace);
+
+    workspace.agent_data.session_id = session_id;
+    if !string_is_empty(state.last_response_id) {
+        workspace.agent_data.previous_response_id = copy_string(state.last_response_id);
+    }
+    if !string_is_empty(state.title) {
+        workspace.agent_data.title = copy_string(state.title);
+    }
+
+    each message in state.messages {
+        add_agent_message(workspace, message.type, message.text);
+    }
+
+    if models_loaded && !string_is_empty(state.model) {
+        matched_model := -1;
+        each model, i in models {
+            model_settings := agent_settings[model.api];
+            if model.name == state.model && model_settings.type == state.type {
+                matched_model = i;
+                if model_settings.url == state.url break;
+            }
+        }
+        if matched_model >= 0 {
+            workspace.agent_data.model = matched_model;
+        }
+    }
+
+    populate_agent_buffer_from_messages(&workspace.agent_data.buffer, workspace.agent_data.messages, true);
+    workspace.agent_data = {
+        buffer = { write_start_line = workspace.agent_data.buffer.line_count - 1; }
+        buffer_window = {
+            line = workspace.agent_data.buffer.line_count - 1;
+            cursor = 0;
+        }
+    }
+    adjust_start_line(&workspace.agent_data.buffer_window, workspace, !workspace.agent_data.display_thinking);
+
+    if workspace.left_window.buffer_window != &workspace.agent_data.buffer_window &&
+       workspace.right_window.buffer_window != &workspace.agent_data.buffer_window {
+        open_agent_window_command();
+    }
+}
+
+cleanup_sessions() {
+    semaphore_wait(&sessions_mutex);
+    session_entries.length = 0;
+    clear_session_list_entries();
+    semaphore_release(&sessions_mutex);
+}
 
 
 // HTTP helpers

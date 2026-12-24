@@ -287,11 +287,22 @@ string, bool toggle_thinking_command() {
 [command, clear]
 string, bool clear_agent_command() {
     workspace := get_workspace();
-    if workspace.agent_data.buffer.read_only {
+    if is_agent_request_in_progress(workspace) {
         return "Unable to clear agent while a request is in progress", false;
     }
 
     reset_agent_data(workspace);
+    return empty_string, false;
+}
+
+[command, sessions]
+string, bool open_sessions_list_command() {
+    workspace := get_workspace();
+    if is_agent_request_in_progress(workspace) {
+        return "Unable to switch sessions while a request is in progress", false;
+    }
+
+    open_sessions_list();
     return empty_string, false;
 }
 
