@@ -71,15 +71,6 @@ struct AgentData {
     request_mutex: Semaphore;
 }
 
-struct AgentState {
-    url: string;
-    type: AgentType;
-    model: string;
-    last_response_id: string;
-    title: string;
-    messages: Array<AgentMessage>;
-}
-
 struct AgentMessage {
     type: AgentMessageType;
     text: string;
@@ -980,6 +971,97 @@ flush_pending_message(Workspace* workspace, AgentResponseState* state) {
     state.pending_message_type = cast(AgentMessageType, 0);
 }
 
+session_file_magic := "AGNT"; #const
+session_file_version: u16 = 1; #const
+session_file_header_size: u64 = 8; #const
+session_record_header_size: u64 = 5; #const
+
+enum SessionFieldTag : u8 {
+    Title = 1;
+    Url;
+    AgentType;
+    Model;
+    LastResponseId;
+    Context;
+    MessageCount;
+    Message;
+}
+
+write_u16_le(u8* destination, u16 value) #inline {
+    destination[0] = cast(u8, value & 0xFF);
+    destination[1] = cast(u8, (value >> 8) & 0xFF);
+}
+
+write_u32_le(u8* destination, u32 value) #inline {
+    destination[0] = cast(u8, value & 0xFF);
+    destination[1] = cast(u8, (value >> 8) & 0xFF);
+    destination[2] = cast(u8, (value >> 16) & 0xFF);
+    destination[3] = cast(u8, (value >> 24) & 0xFF);
+}
+
+u16 read_u16_le(u8* source) #inline {
+    return cast(u16, source[0]) | (cast(u16, source[1]) << 8);
+}
+
+u32 read_u32_le(u8* source) #inline {
+    return cast(u32, source[0]) |
+           (cast(u32, source[1]) << 8) |
+           (cast(u32, source[2]) << 16) |
+           (cast(u32, source[3]) << 24);
+}
+
+write_session_field_header(u8* destination, u64* offset, SessionFieldTag tag, u32 length) #inline {
+    destination[*offset] = cast(u8, tag);
+    write_u32_le(destination + *offset + 1, length);
+    *offset += session_record_header_size;
+}
+
+write_session_string_field(u8* destination, u64* offset, SessionFieldTag tag, string value) #inline {
+    if string_is_empty(value) return;
+    write_session_field_header(destination, offset, tag, cast(u32, value.length));
+    memory_copy(destination + *offset, value.data, value.length);
+    *offset += value.length;
+}
+
+write_session_u8_field(u8* destination, u64* offset, SessionFieldTag tag, u8 value) #inline {
+    write_session_field_header(destination, offset, tag, 1);
+    destination[*offset] = value;
+    *offset += 1;
+}
+
+write_session_u32_field(u8* destination, u64* offset, SessionFieldTag tag, u32 value) #inline {
+    write_session_field_header(destination, offset, tag, 4);
+    write_u32_le(destination + *offset, value);
+    *offset += 4;
+}
+
+bool validate_session_file_header(u8* data, u64 length) {
+    if length < session_file_header_size return false;
+
+    magic: string = { length = 4; data = data; }
+    if magic != session_file_magic return false;
+
+    version := read_u16_le(data + 4);
+    if version != session_file_version return false;
+
+    return true;
+}
+
+bool read_next_session_field(u8* data, u64 total_length, u64* offset, SessionFieldTag* tag, u8** payload, u32* payload_length) {
+    if *offset + session_record_header_size > total_length return false;
+
+    field_tag := cast(SessionFieldTag, data[*offset]);
+    field_length := read_u32_le(data + *offset + 1);
+    payload_start := *offset + session_record_header_size;
+    if payload_start + field_length > total_length return false;
+
+    *tag = field_tag;
+    *payload = data + payload_start;
+    *payload_length = field_length;
+    *offset = payload_start + field_length;
+    return true;
+}
+
 save_agent_state(Workspace* workspace) {
     model_index := workspace.agent_data.model;
     if model_index < 0 || model_index >= models.length return;
@@ -991,18 +1073,41 @@ save_agent_state(Workspace* workspace) {
         workspace.agent_data.session_id = generate_session_id();
     }
 
-    state: AgentState = {
-        url = model_settings.url;
-        type = model_settings.type;
-        model = model.name;
-        last_response_id = workspace.agent_data.previous_response_id;
-        title = workspace.agent_data.title;
-        messages = workspace.agent_data.messages;
+    total_size: u64 = session_file_header_size;
+    if !string_is_empty(workspace.agent_data.title)                total_size += session_record_header_size + workspace.agent_data.title.length;
+    if !string_is_empty(model_settings.url)                        total_size += session_record_header_size + model_settings.url.length;
+    total_size += session_record_header_size + 1;
+    if !string_is_empty(model.name)                                total_size += session_record_header_size + model.name.length;
+    if !string_is_empty(workspace.agent_data.previous_response_id) total_size += session_record_header_size + workspace.agent_data.previous_response_id.length;
+    total_size += session_record_header_size + 4;
+    total_size += session_record_header_size + 4;
+    each message in workspace.agent_data.messages {
+        total_size += session_record_header_size + 1 + message.text.length;
     }
 
-    // TODO Change to not use json
-    serialized := serialize_json(state);
-    defer free_allocation(serialized.data);
+    output_buffer := cast(u8*, allocate(total_size));
+    defer free_allocation(output_buffer);
+
+    memory_copy(output_buffer, session_file_magic.data, 4);
+    write_u16_le(output_buffer + 4, session_file_version);
+    write_u16_le(output_buffer + 6, 0);
+    offset: u64 = session_file_header_size;
+
+    write_session_string_field(output_buffer, &offset, SessionFieldTag.Title, workspace.agent_data.title);
+    write_session_string_field(output_buffer, &offset, SessionFieldTag.Url, model_settings.url);
+    write_session_u8_field(output_buffer, &offset, SessionFieldTag.AgentType, cast(u8, model_settings.type));
+    write_session_string_field(output_buffer, &offset, SessionFieldTag.Model, model.name);
+    write_session_string_field(output_buffer, &offset, SessionFieldTag.LastResponseId, workspace.agent_data.previous_response_id);
+    write_session_u32_field(output_buffer, &offset, SessionFieldTag.Context, workspace.agent_data.context);
+    write_session_u32_field(output_buffer, &offset, SessionFieldTag.MessageCount, cast(u32, workspace.agent_data.messages.length));
+    each message in workspace.agent_data.messages {
+        write_session_field_header(output_buffer, &offset, SessionFieldTag.Message, cast(u32, 1 + message.text.length));
+        output_buffer[offset++] = cast(u8, message.type);
+        if message.text.length {
+            memory_copy(output_buffer + offset, message.text.data, message.text.length);
+            offset += message.text.length;
+        }
+    }
 
     directory_name := sanitize_directory_name(workspace.directory);
     state_file_path := temp_string(home_directory, "/Documents/", application_name, "/agent/", directory_name, "/", workspace.agent_data.session_id);
@@ -1015,7 +1120,7 @@ save_agent_state(Workspace* workspace) {
         return;
     }
 
-    write_buffer_to_file(state_file, serialized.data, serialized.length);
+    write_buffer_to_file(state_file, output_buffer, offset);
     close_file(state_file);
 }
 
@@ -2284,42 +2389,49 @@ load_sessions_list() {
 
     file_name: string;
     is_directory: bool;
+    header_buffer: CArray<u8>[1024];
 
     while get_next_directory_entry(&iterator, &file_name, &is_directory) {
         if is_directory || file_name == "." || file_name == ".." continue;
 
         file_path := temp_string(sessions_directory, "/", file_name);
-        found, file_contents := read_file(file_path, allocate);
-        if !found continue;
+        opened, session_file := open_file(file_path);
+        if !opened continue;
 
-        if string_is_empty(file_contents) || file_contents[0] != '{' {
-            if file_contents.data != null {
-                free_allocation(file_contents.data);
+        read_success, bytes_read := read_file_into_buffer(session_file, &header_buffer, header_buffer.length);
+        close_file(session_file);
+
+        if !read_success || bytes_read <= 0 continue;
+        if !validate_session_file_header(&header_buffer, cast(u64, bytes_read)) continue;
+
+        title := empty_string;
+        offset: u64 = session_file_header_size;
+        tag: SessionFieldTag;
+        payload: u8*;
+        payload_length: u32;
+
+        while read_next_session_field(&header_buffer, cast(u64, bytes_read), &offset, &tag, &payload, &payload_length) {
+            if tag == SessionFieldTag.Title {
+                title = { length = payload_length; data = payload; }
+                break;
             }
-            continue;
+            else if tag == SessionFieldTag.Message {
+                break;
+            }
         }
 
-        // TODO Don't use json
-        state := parse_json<AgentState>(file_contents);
-
-        title := state.title;
         if string_is_empty(title) {
             title = file_name;
         }
 
         allocated_file_path := file_path;
-        allocate_strings(&allocated_file_path);
+        allocate_strings(true, &allocated_file_path);
 
         entry: AgentSessionEntry = {
             session_id = copy_string(file_name);
             file_path = allocated_file_path;
             title = copy_string(title);
         }
-
-        if state.messages.length {
-            free_allocation(state.messages.data);
-        }
-        free_allocation(file_contents.data);
 
         array_insert(&session_list_entries, entry, allocate, reallocate);
     }
@@ -2381,32 +2493,32 @@ change_session_filter(string filter) {
     }
 }
 
-populate_agent_buffer_from_messages(Buffer* buffer, Array<AgentMessage> messages, bool include_trailing_prompt) {
-    each message, i in messages {
-        flags := BufferLineFlags.None;
-        switch message.type {
-            case AgentMessageType.User;     flags = BufferLineFlags.Message;
-            case AgentMessageType.Thinking; flags = BufferLineFlags.Thinking;
-            case AgentMessageType.Response; flags = BufferLineFlags.None;
-        }
+append_agent_buffer_separator(Buffer* buffer) {
+    end_line := get_buffer_line(buffer, buffer.line_count - 1);
+    if end_line.length > 0 {
+        end_line = add_new_line(null, buffer, end_line, false, false);
+        add_new_line(null, buffer, end_line, false, false);
+    }
+    else if end_line.previous != null && end_line.previous.length > 0 {
+        end_line.flags = BufferLineFlags.None;
+        add_new_line(null, buffer, end_line, false, false);
+    }
+}
 
-        add_text_to_end_of_buffer(buffer, message.text, false, flags);
-
-        is_last := i == messages.length - 1;
-        if !is_last || include_trailing_prompt {
-            end_line := get_buffer_line(buffer, buffer.line_count - 1);
-            if end_line.length > 0 {
-                end_line = add_new_line(null, buffer, end_line, false, false);
-                add_new_line(null, buffer, end_line, false, false);
-            }
-            else if end_line.previous != null && end_line.previous.length > 0 {
-                end_line.flags = BufferLineFlags.None;
-                add_new_line(null, buffer, end_line, false, false);
-            }
-        }
+append_agent_buffer_message(Buffer* buffer, AgentMessageType message_type, string text, bool* has_messages) {
+    if *has_messages {
+        append_agent_buffer_separator(buffer);
     }
 
-    calculate_line_digits(buffer);
+    flags := BufferLineFlags.None;
+    switch message_type {
+        case AgentMessageType.User;     flags = BufferLineFlags.Message;
+        case AgentMessageType.Thinking; flags = BufferLineFlags.Thinking;
+        case AgentMessageType.Response; flags = BufferLineFlags.None;
+    }
+
+    add_text_to_end_of_buffer(buffer, text, false, flags);
+    *has_messages = true;
 }
 
 load_session_preview(int thread, JobData data) {
@@ -2428,15 +2540,7 @@ load_session_preview(int thread, JobData data) {
     if !found return;
     defer free_allocation(file_contents.data);
 
-    if string_is_empty(file_contents) || file_contents[0] != '{' return;
-
-    // TODO Remove json
-    state := parse_json<AgentState>(file_contents);
-    defer {
-        if state.messages.length {
-            free_allocation(state.messages.data);
-        }
-    }
+    if !validate_session_file_header(file_contents.data, file_contents.length) return;
 
     preview_buffer := new<Buffer>();
     preview_buffer.read_only = true;
@@ -2445,8 +2549,21 @@ load_session_preview(int thread, JobData data) {
     preview_buffer.lines = allocate_line();
     preview_buffer.last_line = preview_buffer.lines;
 
-    populate_agent_buffer_from_messages(preview_buffer, state.messages, false);
+    has_messages := false;
+    offset: u64 = session_file_header_size;
+    tag: SessionFieldTag;
+    payload: u8*;
+    payload_length: u32;
 
+    while read_next_session_field(file_contents.data, file_contents.length, &offset, &tag, &payload, &payload_length) {
+        if tag == SessionFieldTag.Message && payload_length >= 1 {
+            message_type := cast(AgentMessageType, payload[0]);
+            message_text: string = { length = payload_length - 1; data = payload + 1; }
+            append_agent_buffer_message(preview_buffer, message_type, message_text, &has_messages);
+        }
+    }
+
+    calculate_line_digits(preview_buffer);
     set_pending_selected_entry(request.request_id, preview_buffer, true);
 }
 
@@ -2460,7 +2577,7 @@ select_session(int key) {
     if key >= 0 && key < session_list_entries.length {
         session_id = copy_string(session_list_entries[key].session_id);
         file_path = session_list_entries[key].file_path;
-        allocate_strings(&file_path);
+        allocate_strings(true, &file_path);
     }
     semaphore_release(&sessions_mutex);
 
@@ -2477,40 +2594,102 @@ select_session(int key) {
     }
     defer free_allocation(file_contents.data);
 
-    if string_is_empty(file_contents) || file_contents[0] != '{' {
+    if !validate_session_file_header(file_contents.data, file_contents.length) {
         free_allocation(session_id.data);
         return;
     }
 
-    // TODO Remove json
-    state := parse_json<AgentState>(file_contents);
-    defer {
-        if state.messages.length {
-            free_allocation(state.messages.data);
+    reset_agent_data(workspace);
+    workspace.agent_data.session_id = session_id;
+
+    saved_url := empty_string;
+    saved_type: AgentType;
+    saved_model := empty_string;
+    messages_capacity: u64 = 0;
+    has_messages := false;
+
+    offset: u64 = session_file_header_size;
+    tag: SessionFieldTag;
+    payload: u8*;
+    payload_length: u32;
+
+    while read_next_session_field(file_contents.data, file_contents.length, &offset, &tag, &payload, &payload_length) {
+        switch tag {
+            case SessionFieldTag.Title; {
+                if !string_is_empty(workspace.agent_data.title) {
+                    free_allocation(workspace.agent_data.title.data);
+                }
+                title: string = { length = payload_length; data = payload; }
+                workspace.agent_data.title = copy_string(title);
+            }
+            case SessionFieldTag.Url; {
+                saved_url = { length = payload_length; data = payload; }
+            }
+            case SessionFieldTag.AgentType; {
+                if payload_length == 1 {
+                    saved_type = cast(AgentType, payload[0]);
+                }
+            }
+            case SessionFieldTag.Model; {
+                saved_model = { length = payload_length; data = payload; }
+            }
+            case SessionFieldTag.LastResponseId; {
+                if !string_is_empty(workspace.agent_data.previous_response_id) {
+                    free_allocation(workspace.agent_data.previous_response_id.data);
+                }
+                response_id: string = { length = payload_length; data = payload; }
+                workspace.agent_data.previous_response_id = copy_string(response_id);
+            }
+            case SessionFieldTag.Context; {
+                if payload_length == 4 {
+                    workspace.agent_data.context = read_u32_le(payload);
+                }
+            }
+            case SessionFieldTag.MessageCount; {
+                if payload_length == 4 && workspace.agent_data.messages.data == null {
+                    message_count := read_u32_le(payload);
+                    if message_count > 0 {
+                        blocks := (cast(u64, message_count) + ARRAY_BLOCK_SIZE - 1) / ARRAY_BLOCK_SIZE;
+                        messages_capacity = blocks * ARRAY_BLOCK_SIZE;
+                        workspace.agent_data.messages.data = cast(AgentMessage*, allocate(messages_capacity * size_of(AgentMessage)));
+                    }
+                }
+            }
+            case SessionFieldTag.Message; {
+                if payload_length >= 1 {
+                    message_type := cast(AgentMessageType, payload[0]);
+                    message_text: string = { length = payload_length - 1; data = payload + 1; }
+                    if !string_is_empty(message_text) {
+                        text_copy := copy_string(message_text);
+                        entry: AgentMessage = {
+                            type = message_type;
+                            text = text_copy;
+                        }
+                        if workspace.agent_data.messages.length < messages_capacity {
+                            workspace.agent_data.messages.data[workspace.agent_data.messages.length++] = entry;
+                        }
+                        else {
+                            array_insert(&workspace.agent_data.messages, entry, allocate, reallocate);
+                        }
+                        append_agent_buffer_message(&workspace.agent_data.buffer, message_type, message_text, &has_messages);
+                    }
+                }
+            }
         }
     }
 
-    reset_agent_data(workspace);
-
-    workspace.agent_data.session_id = session_id;
-    if !string_is_empty(state.last_response_id) {
-        workspace.agent_data.previous_response_id = copy_string(state.last_response_id);
+    if has_messages {
+        append_agent_buffer_separator(&workspace.agent_data.buffer);
     }
-    if !string_is_empty(state.title) {
-        workspace.agent_data.title = copy_string(state.title);
-    }
+    calculate_line_digits(&workspace.agent_data.buffer);
 
-    each message in state.messages {
-        add_agent_message(workspace, message.type, message.text);
-    }
-
-    if models_loaded && !string_is_empty(state.model) {
+    if models_loaded && !string_is_empty(saved_model) {
         matched_model := -1;
         each model, i in models {
             model_settings := agent_settings[model.api];
-            if model.name == state.model && model_settings.type == state.type {
+            if model.name == saved_model && model_settings.type == saved_type {
                 matched_model = i;
-                if model_settings.url == state.url break;
+                if model_settings.url == saved_url break;
             }
         }
         if matched_model >= 0 {
@@ -2518,7 +2697,6 @@ select_session(int key) {
         }
     }
 
-    populate_agent_buffer_from_messages(&workspace.agent_data.buffer, workspace.agent_data.messages, true);
     workspace.agent_data = {
         buffer = { write_start_line = workspace.agent_data.buffer.line_count - 1; }
         buffer_window = {
