@@ -240,6 +240,11 @@ string, bool open_models_list_command() {
         return "Loading models", false;
     }
 
+    workspace := get_workspace();
+    if is_agent_request_in_progress(workspace) {
+        return "Unable to switch models while a request is in progress", false;
+    }
+
     open_models_list();
     return empty_string, false;
 }

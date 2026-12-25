@@ -48,13 +48,14 @@ open_sessions_list() {
 }
 
 bool is_agent_request_in_progress(Workspace* workspace) {
-    return workspace.agent_data.buffer.read_only;
+    return workspace.agent_data.request_in_progress;
 }
 
 struct AgentData {
     buffer: Buffer = { title = get_agent_title; }
     buffer_window: BufferWindow;
     model: int = -1;
+    provider_index: int = -1;
     socket: Socket;
     ssl: SSL*;
     request_body_buffer: Array<u8>;
@@ -62,6 +63,7 @@ struct AgentData {
     response_buffer: Array<u8>;
     status: AgentStatus;
     display_thinking: bool;
+    request_in_progress: bool;
     session_id: string;
     previous_response_id: string;
     title: string;
@@ -98,6 +100,8 @@ reset_agent_data(Workspace* workspace) {
         workspace.agent_data.title = empty_string;
     }
 
+    close_and_clear_socket(workspace, workspace.agent_data.ssl != null);
+
     if workspace.agent_data.messages.length {
         each message in workspace.agent_data.messages {
             if !string_is_empty(message.text) {
@@ -110,8 +114,10 @@ reset_agent_data(Workspace* workspace) {
     }
 
     workspace.agent_data = {
+        provider_index = -1;
         context = 0;
         status = AgentStatus.Ready;
+        request_in_progress = false;
         buffer = {
             write_start_line = 0;
             read_only = false;
@@ -132,6 +138,7 @@ enum AgentStatus {
     FunctionCall;
     Cancelled;
     Done;
+    UrlNotConfigured;
 }
 
 bool send_agent_buffer_message() {
@@ -143,6 +150,7 @@ bool send_agent_buffer_message() {
 
     model_index := workspace.agent_data.model;
     if model_index < 0 || model_index >= models.length || !models_loaded return true;
+    if !is_model_allowed_for_workspace(workspace, models[model_index]) return true;
 
     if edit_mode == EditMode.Insert || edit_mode == EditMode.BlockInsert {
         end_insert_mode();
@@ -172,6 +180,7 @@ bool send_agent_buffer_message() {
 
     add_agent_buffer_new_lines(workspace, 2);
     buffer.read_only = true;
+    workspace.agent_data.request_in_progress = true;
     clear_buffer_changes(buffer);
 
     data: JobData;
@@ -193,6 +202,7 @@ send_agent_message(int thread, JobData data) {
 
     semaphore_wait(&workspace.agent_data.request_mutex);
     defer semaphore_release(&workspace.agent_data.request_mutex);
+    defer workspace.agent_data.request_in_progress = false;
 
     model_index := workspace.agent_data.model;
     if model_index < 0 || model_index >= models.length || !models_loaded {
@@ -201,6 +211,7 @@ send_agent_message(int thread, JobData data) {
     }
 
     workspace.agent_data.buffer.read_only = true;
+    workspace.agent_data.request_in_progress = true;
     clear_buffer_changes(&workspace.agent_data.buffer);
     defer {
         end_line := get_buffer_line(&workspace.agent_data.buffer, workspace.agent_data.buffer.line_count - 1);
@@ -218,6 +229,9 @@ send_agent_message(int thread, JobData data) {
 
     model := models[model_index];
     model_settings := agent_settings[model.api];
+    if !is_model_allowed_for_workspace(workspace, model) {
+        return;
+    }
     use_ssl, domain, port := parse_url(model_settings.url);
 
     request_text := build_agent_request(workspace, model, domain, workspace.agent_data.previous_response_id, message);
@@ -227,6 +241,10 @@ send_agent_message(int thread, JobData data) {
 
     if !send_agent_request(workspace, use_ssl, domain, port, request_text) {
         return;
+    }
+
+    if workspace.agent_data.provider_index < 0 {
+        workspace.agent_data.provider_index = model.api;
     }
 
     add_agent_message(workspace, AgentMessageType.User, message);
@@ -2290,15 +2308,36 @@ load_models_job(int thread, JobData data) {
 }
 
 
+bool is_model_allowed_for_workspace(Workspace* workspace, AgentModel model) {
+    if workspace.agent_data.status == AgentStatus.UrlNotConfigured return false;
+    if workspace.agent_data.provider_index < 0 return true;
+    return model.api == workspace.agent_data.provider_index;
+}
+
 Array<ListEntry> get_models() {
     return model_entries;
 }
 
 int get_model_count() {
-    return models.length;
+    workspace := get_workspace();
+    if workspace.agent_data.status == AgentStatus.UrlNotConfigured return 0;
+    if workspace.agent_data.provider_index < 0 {
+        return models.length;
+    }
+
+    count := 0;
+    each model in models {
+        if is_model_allowed_for_workspace(workspace, model) {
+            count++;
+        }
+    }
+
+    return count;
 }
 
 change_model_filter(string filter) {
+    workspace := get_workspace();
+
     if models.length > model_entries_reserved {
         while model_entries_reserved < models.length {
             model_entries_reserved += model_entries_block_size;
@@ -2307,23 +2346,15 @@ change_model_filter(string filter) {
         reallocate_array(&model_entries, model_entries_reserved);
     }
 
-    if string_is_empty(filter) {
-        model_entries.length = models.length;
-        each model, i in models {
-            model_entries[i] = {
+    model_entries.length = 0;
+    has_filter := !string_is_empty(filter);
+    each model, i in models {
+        if !is_model_allowed_for_workspace(workspace, model) continue;
+
+        if !has_filter || string_contains(model.name, filter, false) {
+            model_entries[model_entries.length++] = {
                 key = i;
                 name = model.name;
-            }
-        }
-    }
-    else {
-        model_entries.length = 0;
-        each model, i in models {
-            if string_contains(model.name, filter, false) {
-                model_entries[model_entries.length++] = {
-                    key = i;
-                    name = model.name;
-                }
             }
         }
     }
@@ -2331,8 +2362,20 @@ change_model_filter(string filter) {
 
 select_model(int key) {
     workspace := get_workspace();
+    if is_agent_request_in_progress(workspace) return;
+    if key < 0 || key >= models.length return;
+
+    new_model := models[key];
+    if !is_model_allowed_for_workspace(workspace, new_model) return;
+
+    if workspace.agent_data.model >= 0 && workspace.agent_data.model < models.length {
+        current_model := models[workspace.agent_data.model];
+        if current_model.api != new_model.api {
+            close_and_clear_socket(workspace, workspace.agent_data.ssl != null);
+        }
+    }
+
     workspace.agent_data.model = key;
-    // @Future handle changing provider
 }
 
 model_entries: Array<ListEntry>;
@@ -2683,17 +2726,46 @@ select_session(int key) {
     }
     calculate_line_digits(&workspace.agent_data.buffer);
 
-    if models_loaded && !string_is_empty(saved_model) {
-        matched_model := -1;
-        each model, i in models {
-            model_settings := agent_settings[model.api];
-            if model.name == saved_model && model_settings.type == saved_type {
-                matched_model = i;
-                if model_settings.url == saved_url break;
+    provider_index := -1;
+    if !string_is_empty(saved_url) {
+        each setting, i in agent_settings {
+            if setting.url == saved_url {
+                provider_index = i;
+                if setting.type == saved_type break;
             }
         }
+    }
+
+    if provider_index < 0 {
+        workspace.agent_data = {
+            model = -1;
+            provider_index = -1;
+            status = AgentStatus.UrlNotConfigured;
+            buffer = { read_only = true; }
+        }
+    }
+    else {
+        if workspace.agent_data.messages.length > 0 || !string_is_empty(workspace.agent_data.previous_response_id) {
+            workspace.agent_data.provider_index = provider_index;
+        }
+
+        matched_model := -1;
+        if models_loaded && !string_is_empty(saved_model) {
+            each model, i in models {
+                if model.api == provider_index && model.name == saved_model {
+                    matched_model = i;
+                    break;
+                }
+            }
+        }
+
         if matched_model >= 0 {
             workspace.agent_data.model = matched_model;
+        }
+        else if workspace.agent_data.provider_index >= 0 &&
+                workspace.agent_data.model >= 0 && workspace.agent_data.model < models.length &&
+                !is_model_allowed_for_workspace(workspace, models[workspace.agent_data.model]) {
+            workspace.agent_data.model = -1;
         }
     }
 
@@ -2836,18 +2908,22 @@ bool, Socket connect_to_socket_with_retry(string domain, string port) {
 }
 
 close_and_clear_socket(Workspace* workspace, bool use_ssl) {
-    close_socket(workspace.agent_data.socket);
+    #if os == OS.Linux {
+        if workspace.agent_data.socket.socket > 0 {
+            close_socket(workspace.agent_data.socket);
+            workspace.agent_data.socket.socket = 0;
+        }
+    }
+    #if os == OS.Windows {
+        if workspace.agent_data.socket.socket != null {
+            close_socket(workspace.agent_data.socket);
+            workspace.agent_data.socket.socket = null;
+        }
+    }
 
     if use_ssl && workspace.agent_data.ssl != null {
         SSL_free(workspace.agent_data.ssl);
         workspace.agent_data.ssl = null;
-    }
-
-    #if os == OS.Linux {
-        workspace.agent_data.socket.socket = 0;
-    }
-    #if os == OS.Windows {
-        workspace.agent_data.socket.socket = null;
     }
 }
 
@@ -2905,6 +2981,7 @@ string get_agent_title() {
         case AgentStatus.FunctionCall;     title = "Calling functions";
         case AgentStatus.Cancelled;        title = "Cancelled";
         case AgentStatus.Done;             title = "Finished";
+        case AgentStatus.UrlNotConfigured; title = "Model URL not configured";
     }
 
     model: string;
