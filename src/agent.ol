@@ -61,6 +61,7 @@ struct AgentData {
     request_body_buffer: Array<u8>;
     request_buffer: Array<u8>;
     response_buffer: Array<u8>;
+    mode: AgentMode;
     status: AgentStatus;
     display_thinking: bool;
     request_in_progress: bool;
@@ -71,6 +72,12 @@ struct AgentData {
     context: u32;
     cancel: bool;
     request_mutex: Semaphore;
+}
+
+enum AgentMode {
+    Implement;
+    Research;
+    Suggest;
 }
 
 struct AgentMessage {
@@ -127,7 +134,7 @@ reset_agent_data(Workspace* workspace) {
     clear_buffer_and_window(&workspace.agent_data.buffer, &workspace.agent_data.buffer_window);
 }
 
-enum AgentStatus {
+enum AgentStatus : u8 {
     Ready;
     UnableToConnect;
     Disconnected;
@@ -886,7 +893,46 @@ enum GoogleInteractionDeltaType {
 #private
 
 // Agent functions
-agent_system_instructions := "Do not use latex in the output and make the output text easy to read without formatting. Call the set_title function after the first user message and whenever the topic of the conversation changes."; #const
+agent_system_instructions := "Do not use latex in the output and make the output text easy to read without formatting. Call the set_title function after the first user message and whenever the topic of the conversation changes.\n"; #const
+
+implement_mode_instructions := """
+You are an expert coding agent that will be making changes to this codebase:
+- Communicate clearly using accurate, technical language
+- Write clean, reusable code that fits well in the codebase
+- Follow best practices for the language
+- Ensure the build succeeds before finishing
+"""; #const
+
+research_mode_instructions := """
+You are an expert software engineer that will be planning changes and should not make code changes
+- Communicate clearly using accurate, technical language
+- Plan clean, reusable architecture that fits well in the codebase
+- Follow best practices for the language
+"""; #const
+
+suggest_mode_instructions := """
+You are an expert software engineer that will be making suggestions on what to change and fix in the codebase and should not make code changes
+- Communicate clearly using accurate, technical language
+- Critically analyze current architecture and suggest improvements
+- Reuse existing patterns and designs when appropriate
+- Follow best practices for the language
+"""; #const
+
+string get_agent_instructions(AgentMode mode) #inline {
+    mode_instructions: string;
+
+    switch mode {
+        case AgentMode.Implement;
+            mode_instructions = implement_mode_instructions;
+        case AgentMode.Research;
+            mode_instructions = research_mode_instructions;
+        case AgentMode.Suggest;
+            mode_instructions = suggest_mode_instructions;
+    }
+
+    return temp_string(agent_system_instructions, mode_instructions);
+}
+
 agents_instructions_prefix := "Instructions from AGENTS.md:\n\n"; #const
 
 bool, string read_workspace_agents_file(Workspace* workspace) {
@@ -1396,7 +1442,7 @@ string build_openai_request(Workspace* workspace, AgentModel model, string domai
 
     responses_request: OpenAIResponseRequest = {
         model = model.name;
-        instructions = agent_system_instructions;
+        instructions = get_agent_instructions(workspace.agent_data.mode);
         stream = true;
         tools = tool_schemas;
     }
@@ -1765,7 +1811,7 @@ string build_google_request(Workspace* workspace, AgentModel model, string domai
 
     interaction_request: GoogleInteractionRequest = {
         model = model.name;
-        system_instruction = agent_system_instructions;
+        system_instruction = get_agent_instructions(workspace.agent_data.mode);
         generation_config = {
             thinking_summaries = GoogleInteractionThinkingSummaries.auto;
         }
@@ -3061,21 +3107,6 @@ bool, AddressInfo lookup_address(string domain, string port) {
 string get_agent_title() {
     workspace := get_workspace();
 
-    title: string;
-    switch workspace.agent_data.status {
-        case AgentStatus.Ready;            title = "Ready";
-        case AgentStatus.UnableToConnect;  title = "Unable to connect";
-        case AgentStatus.Disconnected;     title = "Disconnected";
-        case AgentStatus.Pending;          title = "Pending...";
-        case AgentStatus.Thinking;         title = "Thinking...";
-        case AgentStatus.ThinkingComplete; title = "Pending...";
-        case AgentStatus.Outputting;       title = "Outputting...";
-        case AgentStatus.FunctionCall;     title = "Calling functions";
-        case AgentStatus.Cancelled;        title = "Cancelled";
-        case AgentStatus.Done;             title = "Finished";
-        case AgentStatus.UrlNotConfigured; title = "Model URL not configured";
-    }
-
     model: string;
     if workspace.agent_data.model < 0 || workspace.agent_data.model >= models.length {
         model = "No model selected";
@@ -3084,7 +3115,27 @@ string get_agent_title() {
         model = models[workspace.agent_data.model].name;
     }
 
-    return format_string("% | Context: % | %", temp_allocate, model, workspace.agent_data.context, title);
+    title := workspace.agent_data.title;
+    if string_is_empty(title) {
+        title = "New Session";
+    }
+
+    status: string;
+    switch workspace.agent_data.status {
+        case AgentStatus.Ready;            status = "Ready";
+        case AgentStatus.UnableToConnect;  status = "Unable to connect";
+        case AgentStatus.Disconnected;     status = "Disconnected";
+        case AgentStatus.Pending;          status = "Pending...";
+        case AgentStatus.Thinking;         status = "Thinking...";
+        case AgentStatus.ThinkingComplete; status = "Pending...";
+        case AgentStatus.Outputting;       status = "Outputting...";
+        case AgentStatus.FunctionCall;     status = "Calling functions";
+        case AgentStatus.Cancelled;        status = "Cancelled";
+        case AgentStatus.Done;             status = "Finished";
+        case AgentStatus.UrlNotConfigured; status = "Model URL not configured";
+    }
+
+    return format_string("% | % | % | Context: % | %", temp_allocate, model, title, workspace.agent_data.mode, workspace.agent_data.context, status);
 }
 
 adjust_agent_window(Workspace* workspace, BufferLine* line, u32 original_line, u32 original_line_count) {
