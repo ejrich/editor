@@ -190,9 +190,8 @@ serialize_json_schema(JsonSchema json_schema, StringBuffer* buffer) {
     add_char_to_string_buffer(buffer, '"');
 
     if json_schema.description.length {
-        add_to_string_buffer(buffer, ",\"description\":\"");
-        add_to_string_buffer(buffer, json_schema.description);
-        add_char_to_string_buffer(buffer, '"');
+        add_to_string_buffer(buffer, ",\"description\":");
+        serialize_json_string(json_schema.description, buffer);
     }
 
     switch json_schema.type {
@@ -288,7 +287,17 @@ serialize_json_string(string value, StringBuffer* buffer) {
                 case '\t'; add_to_string_buffer(buffer, "\\t");
                 case '"';  add_to_string_buffer(buffer, "\\\"");
                 case '\\'; add_to_string_buffer(buffer, "\\\\");
-                default;   add_char_to_string_buffer(buffer, char);
+                default; {
+                    if char < 0x20 {
+                        hex_digits := "0123456789abcdef"; #const
+                        add_to_string_buffer(buffer, "\\u00");
+                        add_char_to_string_buffer(buffer, hex_digits[(char >> 4) & 0xF]);
+                        add_char_to_string_buffer(buffer, hex_digits[char & 0xF]);
+                    }
+                    else {
+                        add_char_to_string_buffer(buffer, char);
+                    }
+                }
             }
         }
         add_char_to_string_buffer(buffer, '"');
@@ -476,8 +485,10 @@ u64 parse_json_value(string text, u64 i, void* pointer, TypeInfo* type_info) {
                     }
 
                     while j < value.length {
+                        digit := value[j++];
+                        if digit < '0' || digit > '9' break;
                         number *= 10;
-                        number += value[j++] - '0';
+                        number += digit - '0';
                     }
                 }
 
@@ -575,11 +586,13 @@ u64 parse_json_value(string text, u64 i, void* pointer, TypeInfo* type_info) {
                 string_pointer := cast(string*, pointer);
                 *string_pointer = value;
             }
-            else {
-                assert(text[i] == '"', "JSON string value does not begin with '\"'\n");
+            else if text[i] == '"' {
                 i, value = get_json_string(text, i, true);
                 string_pointer := cast(string*, pointer);
                 *string_pointer = value;
+            }
+            else {
+                i = skip_json_value(text, i);
             }
         }
         case TypeKind.Array; {
@@ -587,8 +600,10 @@ u64 parse_json_value(string text, u64 i, void* pointer, TypeInfo* type_info) {
             if text[i] == 'n' {
                 i, value = get_next_json_value(text, i);
             }
+            else if text[i] != '[' {
+                i = skip_json_value(text, i);
+            }
             else {
-                assert(text[i] == '[', "JSON array value does not begin with '['\n");
                 array_struct_type := cast(StructTypeInfo*, type_info);
                 element_pointer_type := cast(PointerTypeInfo*, array_struct_type.fields[1].type_info);
                 element_type := element_pointer_type.pointer_type;
@@ -639,8 +654,10 @@ u64 parse_json_value(string text, u64 i, void* pointer, TypeInfo* type_info) {
             if text[i] == 'n' {
                 i, value = get_next_json_value(text, i);
             }
+            else if text[i] != '"' {
+                i = skip_json_value(text, i);
+            }
             else {
-                assert(text[i] == '"', "JSON enum value does not begin with '\"'\n");
                 i, value = get_json_string(text, i, true);
 
                 enum_type := cast(EnumTypeInfo*, type_info);
@@ -678,8 +695,10 @@ u64 parse_json_value(string text, u64 i, void* pointer, TypeInfo* type_info) {
             if text[i] == 'n' {
                 i, value = get_next_json_value(text, i);
             }
+            else if text[i] != '{' {
+                i = skip_json_value(text, i);
+            }
             else {
-                assert(text[i] == '{', "JSON struct value does not begin with '{'\n");
                 i = parse_json(text, i, pointer, cast(StructTypeInfo*, type_info));
             }
         }
@@ -702,6 +721,29 @@ u64, string get_json_string(string text, u64 i, bool replace = false) {
         if escaping {
             escaping = false;
             if replace {
+                if char == 'u' && i + 4 < text.length {
+                    valid_hex, codepoint := parse_json_hex4(text, i + 1);
+                    if valid_hex {
+                        if codepoint <= 0x7F {
+                            text[string_index++] = cast(u8, codepoint);
+                            result.length++;
+                        }
+                        else if codepoint <= 0x7FF {
+                            text[string_index++] = cast(u8, 0xC0 | (codepoint >> 6));
+                            text[string_index++] = cast(u8, 0x80 | (codepoint & 0x3F));
+                            result.length += 2;
+                        }
+                        else {
+                            text[string_index++] = cast(u8, 0xE0 | (codepoint >> 12));
+                            text[string_index++] = cast(u8, 0x80 | ((codepoint >> 6) & 0x3F));
+                            text[string_index++] = cast(u8, 0x80 | (codepoint & 0x3F));
+                            result.length += 3;
+                        }
+                        i += 5;
+                        continue;
+                    }
+                }
+
                 switch char {
                     case 'b'; char = '\b';
                     case 'f'; char = '\f';
@@ -773,11 +815,74 @@ u64, string get_next_json_value(string text, u64 i) {
     while i < text.length {
         char := text[i];
 
-        if char == ',' || char == '}' || char == ']' break;
+        if char == ',' || char == '}' || char == ']' || is_whitespace(char) break;
 
         result.length++;
         i++;
     }
 
     return i, result;
+}
+
+bool, u32 parse_json_hex4(string text, u64 start) {
+    codepoint: u32;
+    each offset in 4 {
+        char := text[start + offset];
+        digit: u32;
+        if char >= '0' && char <= '9' {
+            digit = char - '0';
+        }
+        else if char >= 'a' && char <= 'f' {
+            digit = char - 'a' + 10;
+        }
+        else if char >= 'A' && char <= 'F' {
+            digit = char - 'A' + 10;
+        }
+        else {
+            return false, 0;
+        }
+        codepoint = (codepoint << 4) | digit;
+    }
+    return true, codepoint;
+}
+
+u64 skip_json_value(string text, u64 i) {
+    if i >= text.length return i;
+
+    char := text[i];
+    _: string;
+    if char == '"' {
+        i, _ = get_json_string(text, i);
+    }
+    else if char == '[' {
+        i++;
+        depth := 0;
+        while i < text.length {
+            char = text[i];
+            if char == '"' {
+                i, _ = get_json_string(text, i);
+            }
+            else {
+                if char == '[' {
+                    depth++;
+                }
+                else if char == ']' {
+                    if depth == 0 {
+                        i++;
+                        break;
+                    }
+                    depth--;
+                }
+                i++;
+            }
+        }
+    }
+    else if char == '{' {
+        i, _ = get_raw_json_object(text, i);
+    }
+    else {
+        i, _ = get_next_json_value(text, i);
+    }
+
+    return i;
 }

@@ -239,6 +239,7 @@ search_file_for_text(Workspace* workspace, Array<SearchResult>* results, string 
     if results.length >= max || query.length == 0 return;
 
     // Try to search in an open buffer
+    semaphore_wait(&workspace.buffers_mutex);
     existing_buffer: Buffer*;
     each buffer in workspace.buffers {
         if buffer.relative_path == relative_path {
@@ -310,8 +311,10 @@ search_file_for_text(Workspace* workspace, Array<SearchResult>* results, string 
             line_number++;
         }
 
+        semaphore_release(&workspace.buffers_mutex);
         return;
     }
+    semaphore_release(&workspace.buffers_mutex);
 
     // Otherwise read the file and search
     success, file_handle := open_file(path);

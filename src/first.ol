@@ -49,12 +49,12 @@ executable_name := "editor";
     create_shader_library();
 
     if intercept_compiler_messages() {
-        profiling_data_variable, function_names_variable, keybind_definitions_variable, commands_variable, tools_variable, tool_schemas_variable: GlobalVariableAst*;
+        profiling_data_variable, function_names_variable, keybind_definitions_variable, commands_variable, tools_variable, tool_schemas_variable, read_only_tool_schemas_variable: GlobalVariableAst*;
         profiled_function_names: Array<string>;
         keybind_functions: Array<KeybindFunction>;
         commands: Array<Command>;
         tool_definitions: Array<ToolDefinition>;
-        function_index, function_names_length, keybind_definitions_length, commands_length, tool_entries_length, tool_schemas_length: int;
+        function_index, function_names_length, keybind_definitions_length, commands_length, tool_entries_length, tool_schemas_length, read_only_tool_schemas_length: int;
 
         message: CompilerMessage;
         while get_next_compiler_message(&message) {
@@ -87,6 +87,9 @@ executable_name := "editor";
                         }
                         if global.name == "tool_schemas" {
                             tool_schemas_variable = global;
+                        }
+                        if global.name == "read_only_tool_schemas" {
+                            read_only_tool_schemas_variable = global;
                         }
                     }
                 }
@@ -141,6 +144,9 @@ executable_name := "editor";
                                 tool_definition := generate_tool(function, arguments_type, output_type);
                                 tool_entries_length += tool_definition.entry.length;
                                 tool_schemas_length += tool_definition.schema.length;
+                                if tool_definition.read_only {
+                                    read_only_tool_schemas_length += tool_definition.schema.length;
+                                }
                                 array_insert(&tool_definitions, tool_definition);
                             }
                             else {
@@ -312,6 +318,22 @@ executable_name := "editor";
 
                         set_global_variable_value(tools_variable, tool_entries_initial_value);
                         set_global_variable_value(tool_schemas_variable, tool_schemas_initial_value);
+
+                        if read_only_tool_schemas_length > 0 && read_only_tool_schemas_variable != null {
+                            read_only_tool_schemas_length++;
+                            read_only_tool_schemas_initial_value: string = { length = read_only_tool_schemas_length; data = default_allocator(read_only_tool_schemas_length); }
+                            defer default_free(read_only_tool_schemas_initial_value.data);
+
+                            k: u64;
+                            insert_string(read_only_tool_schemas_initial_value, &k, "[");
+                            each tool in tool_definitions {
+                                if tool.read_only {
+                                    insert_string(read_only_tool_schemas_initial_value, &k, tool.schema);
+                                }
+                            }
+                            read_only_tool_schemas_initial_value[k - 1] = ']';
+                            set_global_variable_value(read_only_tool_schemas_variable, read_only_tool_schemas_initial_value);
+                        }
                     }
                 }
                 case CompilerMessageType.CodeGenerated; {}
@@ -599,6 +621,7 @@ struct ToolDefinition {
     name: string;
     entry: string;
     schema: string;
+    read_only: bool;
 }
 
 int tool_sort(ToolDefinition a, ToolDefinition b) {
@@ -673,7 +696,8 @@ string, bool __%(Workspace* workspace, string args) {
     add_code(code_string);
 
     // Format the tool entry
-    tool_entry := format_string("{name=\"%\";call=__%;},", tool.name, tool.name);
+    is_read_only := array_contains(function.attributes, "read_only");
+    tool_entry := format_string("{name=\"%\";call=__%;read_only=%;},", tool.name, tool.name, is_read_only);
 
     // Format the tool schema
     start := "{type=ToolSchemaType.function;name=\""; #const
@@ -705,6 +729,7 @@ string, bool __%(Workspace* workspace, string args) {
     tool = {
         entry = tool_entry;
         schema = tool_schema;
+        read_only = is_read_only;
     }
     return tool;
 }

@@ -14,10 +14,12 @@ interface string, bool ToolCall(Workspace* workspace, string arguments)
 struct Tool {
     name: string;
     call: ToolCall;
+    read_only: bool;
 }
 
 tools: Array<Tool>;
 tool_schemas: Array<ToolSchema>;
+read_only_tool_schemas: Array<ToolSchema>;
 
 struct SetTitleArguments {
     ["The title of the session"]
@@ -31,13 +33,15 @@ struct SetTitleOutput {
     error: string;
 }
 
-[tool, "Sets the title of the agent session"]
+[tool, "Sets the title of the agent session", read_only]
 string, bool set_title(Workspace* workspace, SetTitleArguments args, SetTitleOutput output) {
-    if !string_is_empty(workspace.agent_data.title) {
-        free_allocation(workspace.agent_data.title.data);
+    old_title := workspace.agent_data.title;
+    workspace.agent_data.title = copy_string(args.title);
+
+    if !string_is_empty(old_title) {
+        free_allocation(old_title.data);
     }
 
-    workspace.agent_data.title = copy_string(args.title);
     return "{\"success\":true}", false;
 }
 
@@ -57,16 +61,24 @@ struct ReadFileOutput {
     error: string;
 }
 
-[tool, "Reads the entire text of a requested file"]
+[tool, "Reads the entire text of a requested file", read_only]
 string, bool read_file_text(Workspace* workspace, ReadFileArguments args, ReadFileOutput output) {
+    if !is_valid_workspace_relative_path(args.file) return "{\"success\":false,\"error\":\"Invalid file path\"}", false;
+
     path := temp_string(workspace.directory, "/", args.file);
     if !file_exists(path) return "{\"success\":false,\"error\":\"File doesn't exist\"}", false;
+    if is_directory(path) return "{\"success\":false,\"error\":\"Path is a directory\"}", false;
 
     semaphore_wait(&workspace.buffers_mutex);
     buffer := open_workspace_file_buffer(workspace, path, args.file);
     if buffer == null {
         semaphore_release(&workspace.buffers_mutex);
         return "{\"success\":false,\"error\":\"Unable to load file\"}", false;
+    }
+
+    if buffer.is_binary {
+        semaphore_release(&workspace.buffers_mutex);
+        return "{\"success\":false,\"error\":\"Cannot read binary file\"}", false;
     }
 
     text := read_buffer_lines(buffer, 1, buffer.line_count);
@@ -110,16 +122,24 @@ struct ReadFileLinesOutput {
     error: string;
 }
 
-[tool, "Reads a block of lines from a requested file"]
+[tool, "Reads a block of lines from a requested file", read_only]
 string, bool read_file_lines(Workspace* workspace, ReadFileLineArguments args, ReadFileLinesOutput output) {
+    if !is_valid_workspace_relative_path(args.file) return "{\"success\":false,\"error\":\"Invalid file path\"}", false;
+
     path := temp_string(workspace.directory, "/", args.file);
     if !file_exists(path) return "{\"success\":false,\"error\":\"File doesn't exist\"}", false;
+    if is_directory(path) return "{\"success\":false,\"error\":\"Path is a directory\"}", false;
 
     semaphore_wait(&workspace.buffers_mutex);
     buffer := open_workspace_file_buffer(workspace, path, args.file);
     if buffer == null {
         semaphore_release(&workspace.buffers_mutex);
         return "{\"success\":false,\"error\":\"Unable to load file\"}", false;
+    }
+
+    if buffer.is_binary {
+        semaphore_release(&workspace.buffers_mutex);
+        return "{\"success\":false,\"error\":\"Cannot read binary file\"}", false;
     }
 
     start_line := clamp(args.start, 1, buffer.line_count);
@@ -129,7 +149,7 @@ string, bool read_file_lines(Workspace* workspace, ReadFileLineArguments args, R
     text := read_buffer_lines(buffer, start_line, end_line);
     semaphore_release(&workspace.buffers_mutex);
 
-    update_message := format_string("Read '%' lines %-%\n", allocate, args.file, args.start, args.end);
+    update_message := format_string("Read '%' lines %-%\n", allocate, args.file, start_line, end_line);
     add_to_agent_buffer(workspace, update_message);
     free_allocation(update_message.data);
 
@@ -163,6 +183,8 @@ struct CreateFileOutput {
 
 [tool, "Creates a file with the specified text"]
 string, bool create_file(Workspace* workspace, CreateFileArguments args, CreateFileOutput output) {
+    if !is_valid_workspace_relative_path(args.file_path) return "{\"success\":false,\"error\":\"Invalid file path\"}", false;
+
     path := temp_string(workspace.directory, "/", args.file_path);
     if file_exists(path) return "{\"success\":false,\"error\":\"File already exists\"}", false;
 
@@ -173,15 +195,18 @@ string, bool create_file(Workspace* workspace, CreateFileArguments args, CreateF
         return "{\"success\":false,\"error\":\"Unable to create file\"}", false;
     }
 
+    reset_buffer_contents(buffer);
     add_text_to_end_of_buffer(buffer, args.text, false);
+    calculate_line_digits(buffer);
+    clamp_workspace_buffer_windows(workspace, buffer);
     success, lines, bytes, saved_file := save_buffer(workspace, buffer);
     semaphore_release(&workspace.buffers_mutex);
+
+    if !success return "{\"success\":false,\"error\":\"Unable to save file\"}", false;
 
     update_message := format_string("Created '%' with % bytes\n", allocate, args.file_path, args.text.length);
     add_to_agent_buffer(workspace, update_message);
     free_allocation(update_message.data);
-
-    if !success return "{\"success\":false,\"error\":\"Unable to save file\"}", false;
 
     output = {
         file_path = args.file_path;
@@ -194,7 +219,7 @@ string, bool create_file(Workspace* workspace, CreateFileArguments args, CreateF
 struct WriteFileArguments {
     ["The path of the file to write"]
     file: string;
-    ["Commands for how to edit the file"]
+    ["Commands for how to edit the file, applied sequentially in order (line numbers reflect prior commands)"]
     write_commands: Array<WriteFileCommand>;
 }
 
@@ -228,14 +253,33 @@ struct WriteFileOutput {
 
 [tool, "Writes to a file with commands"]
 string, bool write_file(Workspace* workspace, WriteFileArguments args, WriteFileOutput output) {
+    defer free_allocation(args.write_commands.data);
+
+    if !is_valid_workspace_relative_path(args.file) return "{\"success\":false,\"error\":\"Invalid file path\"}", false;
+
     path := temp_string(workspace.directory, "/", args.file);
     if !file_exists(path) return "{\"success\":false,\"error\":\"File doesn't exist\"}", false;
+    if is_directory(path) return "{\"success\":false,\"error\":\"Path is a directory\"}", false;
+
+    each command in args.write_commands {
+        switch command.type {
+            case WriteFileCommandType.Insert;
+            case WriteFileCommandType.Delete;
+            case WriteFileCommandType.Overwrite; {}
+            default; return "{\"success\":false,\"error\":\"Invalid write command type\"}", false;
+        }
+    }
 
     semaphore_wait(&workspace.buffers_mutex);
     buffer := open_workspace_file_buffer(workspace, path, args.file);
     if buffer == null {
         semaphore_release(&workspace.buffers_mutex);
         return "{\"success\":false,\"error\":\"Unable to open file\"}", false;
+    }
+
+    if buffer.is_binary {
+        semaphore_release(&workspace.buffers_mutex);
+        return "{\"success\":false,\"error\":\"Cannot write to binary file\"}", false;
     }
 
     each command in args.write_commands {
@@ -258,50 +302,50 @@ string, bool write_file(Workspace* workspace, WriteFileArguments args, WriteFile
             case WriteFileCommandType.Insert; {
                 if command.start_line > buffer.line_count {
                     insert_line := buffer.line_count;
-                    begin_change(buffer, -1, 0, 0, buffer.line_count - 1);
+                    change := begin_buffer_change(buffer, -1, 0, 0, buffer.line_count - 1);
 
                     line := get_buffer_line(buffer, buffer.line_count - 1);
                     line = add_new_line(null, buffer, line, false, false);
                     lines_written := add_text_lines_to_buffer(buffer, line, command.text);
 
-                    record_change(buffer, insert_line, insert_line + lines_written, 0, insert_line + lines_written);
+                    record_buffer_change(buffer, change, insert_line, insert_line + lines_written, 0, insert_line + lines_written);
                     output.lines_written += lines_written + 1;
                 }
                 else {
-                    begin_change(buffer, -1, 0, 0, start_line);
+                    change := begin_buffer_change(buffer, -1, 0, 0, start_line);
 
                     line := get_buffer_line(buffer, start_line);
                     line = add_new_line(null, buffer, line, true, false);
                     lines_written := add_text_lines_to_buffer(buffer, line, command.text);
 
-                    record_change(buffer, start_line, start_line + lines_written, 0, start_line + lines_written);
+                    record_buffer_change(buffer, change, start_line, start_line + lines_written, 0, start_line + lines_written);
                     output.lines_written += lines_written + 1;
                 }
             }
             case WriteFileCommandType.Delete; {
-                begin_change(buffer, start_line, end_line, 0, start_line);
+                change := begin_buffer_change(buffer, start_line, end_line, 0, start_line);
 
                 line := get_buffer_line(buffer, start_line);
                 if start_line == 0 && end_line >= buffer.line_count - 1 {
                     delete_from_line(line, 0, line.length - 1);
                     delete_lines_in_range(buffer, line, line_range, false);
-                    record_change(buffer, 0, 0, 0, 0);
+                    record_buffer_change(buffer, change, 0, 0, 0, 0);
                 }
                 else {
                     delete_lines_in_range(buffer, line, line_range, true);
-                    record_change(buffer, -1, 0, 0, clamp(start_line, 0, buffer.line_count - 1));
+                    record_buffer_change(buffer, change, -1, 0, 0, clamp(start_line, 0, buffer.line_count - 1));
                 }
                 output.lines_deleted += line_range + 1;
             }
             case WriteFileCommandType.Overwrite; {
-                begin_change(buffer, start_line, end_line, 0, start_line);
+                change := begin_buffer_change(buffer, start_line, end_line, 0, start_line);
 
                 line := get_buffer_line(buffer, start_line);
                 delete_from_line(line, 0, line.length - 1);
                 delete_lines_in_range(buffer, line, line_range, false);
                 lines_written := add_text_lines_to_buffer(buffer, line, command.text);
 
-                record_change(buffer, start_line, start_line + lines_written, 0, start_line + lines_written);
+                record_buffer_change(buffer, change, start_line, start_line + lines_written, 0, start_line + lines_written);
                 output.lines_deleted += line_range + 1;
                 output.lines_written += lines_written + 1;
             }
@@ -310,17 +354,22 @@ string, bool write_file(Workspace* workspace, WriteFileArguments args, WriteFile
 
     calculate_line_digits(buffer);
     saved, lines, bytes, saved_file := save_buffer(workspace, buffer);
+    if !saved {
+        reloaded_index := get_or_open_file_buffer(workspace, path, args.file, false, reload = true, force_allocation = true);
+        if reloaded_index >= 0 {
+            buffer = &workspace.buffers[reloaded_index];
+        }
+    }
+    clamp_workspace_buffer_windows(workspace, buffer);
     semaphore_release(&workspace.buffers_mutex);
-
-    update_message := format_string("Wrote to '%' +% -%\n", allocate, args.file, output.lines_written, output.lines_deleted);
-    add_to_agent_buffer(workspace, update_message);
-    free_allocation(update_message.data);
-
-    free_allocation(args.write_commands.data);
 
     if !saved {
         return "{\"success\":false,\"error\":\"Unable to save file\"}", false;
     }
+
+    update_message := format_string("Wrote to '%' +% -%\n", allocate, args.file, output.lines_written, output.lines_deleted);
+    add_to_agent_buffer(workspace, update_message);
+    free_allocation(update_message.data);
 
     output.success = true;
     output_json := serialize_json(output);
@@ -345,8 +394,14 @@ struct RenameFileOutput {
 
 [tool, "Renames a file"]
 string, bool rename_file(Workspace* workspace, RenameFileArguments args, RenameFileOutput output) {
+    if !is_valid_workspace_relative_path(args.file) || !is_valid_workspace_relative_path(args.new_path) {
+        return "{\"success\":false,\"error\":\"Invalid file path\"}", false;
+    }
+
     path := temp_string(workspace.directory, "/", args.file);
     if !file_exists(path) return "{\"success\":false,\"error\":\"File doesn't exist\"}", false;
+    if is_directory(path) return "{\"success\":false,\"error\":\"Path is a directory\"}", false;
+
     new_path := temp_string(workspace.directory, "/", args.new_path);
     if file_exists(new_path) return "{\"success\":false,\"error\":\"New file already exists\"}", false;
 
@@ -358,6 +413,24 @@ string, bool rename_file(Workspace* workspace, RenameFileArguments args, RenameF
             allocate_strings(&new_relative_path);
             old_path := buffer.relative_path;
             old_path_allocated := buffer.path_allocated;
+
+            if buffer.is_binary {
+                create_directories_recursively(new_path);
+                if !rename_file(path, new_path) {
+                    free_allocation(new_relative_path.data);
+                    semaphore_release(&workspace.buffers_mutex);
+                    return "{\"success\":false,\"error\":\"Unable to rename file\"}", false;
+                }
+                buffer.relative_path = new_relative_path;
+                buffer.path_allocated = true;
+                buffer.syntax = get_syntax_for_file(new_path);
+                if old_path_allocated {
+                    free_allocation(old_path.data);
+                }
+                buffer_exists = true;
+                break;
+            }
+
             buffer.relative_path = new_relative_path;
             buffer.path_allocated = true;
 
@@ -369,13 +442,19 @@ string, bool rename_file(Workspace* workspace, RenameFileArguments args, RenameF
                 semaphore_release(&workspace.buffers_mutex);
                 return "{\"success\":false,\"error\":\"Unable to save new file\"}", false;
             }
-            if old_path_allocated {
-                free_allocation(old_path.data);
-            }
             if !delete_file(path) {
+                delete_file(new_path);
+                buffer.relative_path = old_path;
+                buffer.path_allocated = old_path_allocated;
+                free_allocation(new_relative_path.data);
                 semaphore_release(&workspace.buffers_mutex);
                 return "{\"success\":false,\"error\":\"Unable to delete old file\"}", false;
             }
+            if old_path_allocated {
+                free_allocation(old_path.data);
+            }
+            buffer.syntax = get_syntax_for_file(new_path);
+            invalidate_syntax_cache(&buffer, 0);
 
             buffer_exists = true;
             break;
@@ -416,9 +495,14 @@ struct DeleteFileOutput {
 
 [tool, "Deletes a file"]
 string, bool delete_file(Workspace* workspace, DeleteFileArguments args, DeleteFileOutput output) {
+    if !is_valid_workspace_relative_path(args.file) return "{\"success\":false,\"error\":\"Invalid file path\"}", false;
+
     path := temp_string(workspace.directory, "/", args.file);
     if !file_exists(path) return "{\"success\":false,\"error\":\"File doesn't exist\"}", false;
+    if is_directory(path) return "{\"success\":false,\"error\":\"Path is a directory\"}", false;
     if !delete_file(path) return "{\"success\":false,\"error\":\"Unable to delete file\"}", false;
+
+    clear_deleted_workspace_buffer(workspace, args.file);
 
     update_message := temp_string("Deleted '", args.file, "'\n");
     add_to_agent_buffer(workspace, update_message);
@@ -436,7 +520,7 @@ struct FindFilesOutput {
     results: Array<string>;
 }
 
-[tool, "Searches for files"]
+[tool, "Searches for files", read_only]
 string, bool find_files(Workspace* workspace, FindFilesArguments args, FindFilesOutput output) {
     update_message := temp_string("Searching for files '", args.query, "'");
     add_to_agent_buffer(workspace, update_message);
@@ -480,7 +564,7 @@ struct SearchResult {
     column: u32;
 }
 
-[tool, "Searches for text"]
+[tool, "Searches for text", read_only]
 string, bool search_for_text(Workspace* workspace, SearchArguments args, SearchOutput output) {
     update_message := temp_string("Searching for text '", args.query, "'");
     add_to_agent_buffer(workspace, update_message);
@@ -512,7 +596,7 @@ struct StatusCheckOutput {
     completed: bool;
 }
 
-[tool, "Give the user a status update"]
+[tool, "Give the user a status update", read_only]
 string, bool status_check(Workspace* workspace, StatusCheckArguments args, StatusCheckOutput output) {
     add_to_agent_buffer(workspace, args.message);
     add_agent_buffer_new_lines(workspace, 2);
@@ -520,6 +604,87 @@ string, bool status_check(Workspace* workspace, StatusCheckArguments args, Statu
 }
 
 #private
+
+bool is_valid_workspace_relative_path(string relative_path) {
+    if string_is_empty(relative_path) return false;
+    if relative_path[0] == '/' || relative_path[0] == '\\' return false;
+    if relative_path.length >= 2 && relative_path[1] == ':' return false;
+
+    segment_start: u64 = 0;
+    each i in relative_path.length {
+        char := relative_path[i];
+        if char == 0 return false;
+        if char == '/' || char == '\\' {
+            segment_length := i - segment_start;
+            if segment_length == 2 && relative_path[segment_start] == '.' && relative_path[segment_start + 1] == '.' {
+                return false;
+            }
+            segment_start = i + 1;
+        }
+    }
+
+    segment_length := relative_path.length - segment_start;
+    if segment_length == 2 && relative_path[segment_start] == '.' && relative_path[segment_start + 1] == '.' {
+        return false;
+    }
+
+    return true;
+}
+
+reset_buffer_contents(Buffer* buffer) {
+    clear_buffer_changes(buffer);
+    free_lines(buffer.lines);
+    line := allocate_line();
+    buffer.lines = line;
+    buffer.last_line = line;
+    buffer.line_count = 1;
+    buffer.line_count_digits = 1;
+    buffer.is_binary = false;
+    buffer.hex_view = false;
+    buffer.has_changes = false;
+    invalidate_syntax_cache(buffer, 0);
+}
+
+clamp_buffer_window_chain(BufferWindow* window, int buffer_index, Buffer* buffer) {
+    while window {
+        if window.buffer_index == buffer_index {
+            window.line = clamp(window.line, 0, buffer.line_count - 1);
+            window.start_line = clamp(window.start_line, 0, buffer.line_count - 1);
+            line := get_buffer_line(buffer, window.line);
+            if line != null && window.cursor > line.length {
+                window.cursor = line.length;
+            }
+        }
+        window = window.next;
+    }
+}
+
+clamp_workspace_buffer_windows(Workspace* workspace, Buffer* buffer) {
+    buffer_index := -1;
+    each workspace_buffer, i in workspace.buffers {
+        if &workspace_buffer == buffer {
+            buffer_index = i;
+            break;
+        }
+    }
+    if buffer_index < 0 return;
+
+    clamp_buffer_window_chain(workspace.left_window.buffer_window, buffer_index, buffer);
+    clamp_buffer_window_chain(workspace.right_window.buffer_window, buffer_index, buffer);
+}
+
+clear_deleted_workspace_buffer(Workspace* workspace, string relative_path) {
+    semaphore_wait(&workspace.buffers_mutex);
+    each buffer, i in workspace.buffers {
+        if buffer.relative_path == relative_path {
+            reset_buffer_contents(&buffer);
+            clamp_buffer_window_chain(workspace.left_window.buffer_window, i, &buffer);
+            clamp_buffer_window_chain(workspace.right_window.buffer_window, i, &buffer);
+            break;
+        }
+    }
+    semaphore_release(&workspace.buffers_mutex);
+}
 
 string read_buffer_lines(Buffer* buffer, int start, int end) {
     start = clamp(start, 1, buffer.line_count);

@@ -1,5 +1,5 @@
 // Recording prior states
-begin_change(Buffer* buffer, s32 start_line, u32 end_line, u32 cursor, u32 cursor_line) {
+Change* begin_buffer_change(Buffer* buffer, s32 start_line, u32 end_line, u32 cursor, u32 cursor_line) {
     value: ChangeValue = {
         start_line = start_line;
         end_line = end_line;
@@ -11,8 +11,13 @@ begin_change(Buffer* buffer, s32 start_line, u32 end_line, u32 cursor, u32 curso
         value.value = record_change_lines(buffer, start_line, end_line);
     }
 
-    pending_changes = new<Change>();
-    pending_changes.old = value;
+    change := new<Change>();
+    change.old = value;
+    return change;
+}
+
+begin_change(Buffer* buffer, s32 start_line, u32 end_line, u32 cursor, u32 cursor_line) {
+    pending_changes = begin_buffer_change(buffer, start_line, end_line, cursor, cursor_line);
 }
 
 begin_line_change(BufferLine* line, u32 line_number, u32 cursor, s32 cursor_line = -1) {
@@ -182,6 +187,23 @@ update_insert_mode_change(Buffer* buffer, u32 line_number, bool merging = false)
 
 
 // Recording new state
+record_buffer_change(Buffer* buffer, Change* change, s32 start_line, u32 end_line, u32 cursor, u32 cursor_line) {
+    assert(change != null);
+
+    value: ChangeValue = {
+        start_line = start_line;
+        end_line = end_line;
+        cursor = cursor;
+        cursor_line = cursor_line;
+    }
+
+    if start_line >= 0 {
+        value.value = record_change_lines(buffer, start_line, end_line);
+    }
+
+    add_change_to_buffer(buffer, change, value);
+}
+
 record_change(Buffer* buffer, s32 start_line, u32 end_line, u32 cursor, u32 cursor_line) {
     assert(pending_changes != null);
 
@@ -256,22 +278,22 @@ record_insert_mode_change(Buffer* buffer, u32 line_number, u32 cursor) {
     add_changes_to_buffer(buffer, value);
 }
 
-add_changes_to_buffer(Buffer* buffer, ChangeValue value) {
+add_change_to_buffer(Buffer* buffer, Change* change, ChangeValue value) {
     buffer.has_changes = true;
     invalidate_line: u32 = 0;
-    if pending_changes.old.start_line >= 0 && value.start_line >= 0 {
-        invalidate_line = cast(u32, pending_changes.old.start_line);
+    if change.old.start_line >= 0 && value.start_line >= 0 {
+        invalidate_line = cast(u32, change.old.start_line);
         if cast(u32, value.start_line) < invalidate_line {
             invalidate_line = cast(u32, value.start_line);
         }
     }
     invalidate_syntax_cache(buffer, invalidate_line);
-    pending_changes.new = value;
-    pending_changes.previous = buffer.last_change;
+    change.new = value;
+    change.previous = buffer.last_change;
 
     if buffer.last_change
-        buffer.last_change.next = pending_changes;
-    buffer.last_change = pending_changes;
+        buffer.last_change.next = change;
+    buffer.last_change = change;
 
     // Free the next changes in the tree, as they have been overwritten by the new change
     next := buffer.next_change;
@@ -282,6 +304,10 @@ add_changes_to_buffer(Buffer* buffer, ChangeValue value) {
     }
 
     buffer.next_change = null;
+}
+
+add_changes_to_buffer(Buffer* buffer, ChangeValue value) {
+    add_change_to_buffer(buffer, pending_changes, value);
     pending_changes = null;
 }
 

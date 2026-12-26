@@ -1309,18 +1309,22 @@ string handle_function_calls(Workspace* workspace, AgentModel model, string doma
     return request_text;
 }
 
-string, bool call_function(Workspace* workspace, FunctionCall function_call) {
-    result: string;
-    allocated: bool;
+Array<ToolSchema> get_tool_schemas(AgentMode mode) #inline {
+    if mode == AgentMode.Implement return tool_schemas;
+    return read_only_tool_schemas;
+}
 
+string, bool call_function(Workspace* workspace, FunctionCall function_call) {
     each tool in tools {
         if tool.name == function_call.name {
-            result, allocated = tool.call(workspace, function_call.arguments);
-            break;
+            if workspace.agent_data.mode != AgentMode.Implement && !tool.read_only {
+                return "{\"success\":false,\"error\":\"Tool is not allowed in current agent mode\"}", false;
+            }
+            return tool.call(workspace, function_call.arguments);
         }
     }
 
-    return result, allocated;
+    return "{\"success\":false,\"error\":\"Unknown tool\"}", false;
 }
 
 // API Dispatch
@@ -1444,7 +1448,7 @@ string build_openai_request(Workspace* workspace, AgentModel model, string domai
         model = model.name;
         instructions = get_agent_instructions(workspace.agent_data.mode);
         stream = true;
-        tools = tool_schemas;
+        tools = get_tool_schemas(workspace.agent_data.mode);
     }
 
     if !string_is_empty(follow_up_message) && function_call_output.length == 0 {
@@ -1815,7 +1819,7 @@ string build_google_request(Workspace* workspace, AgentModel model, string domai
         generation_config = {
             thinking_summaries = GoogleInteractionThinkingSummaries.auto;
         }
-        tools = tool_schemas;
+        tools = get_tool_schemas(workspace.agent_data.mode);
         stream = true;
         store = true;
     }

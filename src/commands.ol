@@ -110,6 +110,17 @@ string, bool reload_file() {
     return empty_string, false;
 }
 
+[command, reload_all]
+string, bool reload_all_files() {
+    workspace := get_workspace();
+
+    each buffer in workspace.buffers {
+        open_file_buffer(buffer.relative_path, false, true);
+    }
+
+    return "Reloaded all files", false;
+}
+
 [command, reload_settings]
 string, bool reload_configurations() {
     load_settings_file();
