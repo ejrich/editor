@@ -885,3 +885,19 @@ cancel_agent(ModCode mod) {
 toggle_thinking(ModCode mod) {
     toggle_thinking_command();
 }
+
+[keybind, no_repeat]
+cycle_agent_mode(ModCode mod) {
+    workspace := get_workspace();
+    buffer_window := get_current_window();
+    if buffer_window != &workspace.agent_data.buffer_window || is_agent_request_in_progress(workspace) return;
+
+    switch workspace.agent_data.mode {
+        case AgentMode.Implement;
+            workspace.agent_data.mode = AgentMode.Research;
+        case AgentMode.Research;
+            workspace.agent_data.mode = AgentMode.Suggest;
+        case AgentMode.Suggest;
+            workspace.agent_data.mode = AgentMode.Implement;
+    }
+}

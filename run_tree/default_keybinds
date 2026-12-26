@@ -63,3 +63,4 @@ debugger_skip_to=Control+F11
 open_agent=Control+Shift+A
 cancel_agent=Control+C
 toggle_thinking=Control+P
+cycle_agent_mode=Shift+Tab
