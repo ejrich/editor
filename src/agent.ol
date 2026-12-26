@@ -234,7 +234,20 @@ send_agent_message(int thread, JobData data) {
     }
     use_ssl, domain, port := parse_url(model_settings.url);
 
-    request_text := build_agent_request(workspace, model, domain, workspace.agent_data.previous_response_id, message);
+    agents_instructions := empty_string;
+    if string_is_empty(workspace.agent_data.previous_response_id) {
+        found_agents_file, loaded_instructions := read_workspace_agents_file(workspace);
+        if found_agents_file {
+            agents_instructions = loaded_instructions;
+        }
+    }
+
+    request_text := build_agent_request(workspace, model, domain, workspace.agent_data.previous_response_id, message, agents_instructions);
+
+    if !string_is_empty(agents_instructions) {
+        free_allocation(agents_instructions.data);
+    }
+
     if string_is_empty(request_text) {
         return;
     }
@@ -570,6 +583,7 @@ struct OpenAIResponseOutputContent {
 enum OpenAIResponseOutputContentType {
     output_text = 1;
     reasoning_text;
+    input_text;
 }
 
 struct OpenAIResponseUsage {
@@ -649,6 +663,8 @@ struct GoogleInteractionRequest {
     input_steps: Array<GoogleInteractionStep>;
     [json_field, input]
     input_contents: Array<GoogleInteractionContent>;
+    [json_field, input]
+    input_text_contents: Array<GoogleInteractionTextContent>;
     [json_field, input]
     input_turns: Array<GoogleInteractionTurn>;
     system_instruction: string;
@@ -871,6 +887,34 @@ enum GoogleInteractionDeltaType {
 
 // Agent functions
 agent_system_instructions := "Do not use latex in the output and make the output text easy to read without formatting. Call the set_title function after the first user message and whenever the topic of the conversation changes."; #const
+agents_instructions_prefix := "Instructions from AGENTS.md:\n\n"; #const
+
+bool, string read_workspace_agents_file(Workspace* workspace) {
+    if string_is_empty(workspace.directory) return false, empty_string;
+
+    file_path := temp_string(workspace.directory, "/AGENTS.md");
+    found, file_contents := read_file(file_path, allocate);
+    if !found return false, empty_string;
+    defer if file_contents.data != null free_allocation(file_contents.data);
+
+    has_content := false;
+    each i in file_contents.length {
+        if !is_whitespace(file_contents[i]) {
+            has_content = true;
+            break;
+        }
+    }
+
+    if !has_content return false, empty_string;
+
+    total_length := agents_instructions_prefix.length + file_contents.length;
+    instructions_buffer := cast(u8*, allocate(total_length));
+    memory_copy(instructions_buffer, agents_instructions_prefix.data, agents_instructions_prefix.length);
+    memory_copy(instructions_buffer + agents_instructions_prefix.length, file_contents.data, file_contents.length);
+
+    instructions: string = { length = total_length; data = instructions_buffer; }
+    return true, instructions;
+}
 
 struct FunctionCall {
     name: string;
@@ -1254,13 +1298,13 @@ parse_models_response(AgentType type, u32 api_index, string body) {
     }
 }
 
-string build_agent_request(Workspace* workspace, AgentModel model, string domain, string response_id, string message) {
+string build_agent_request(Workspace* workspace, AgentModel model, string domain, string response_id, string message, string follow_up_message = empty_string) {
     model_settings := agent_settings[model.api];
     switch model_settings.type {
         case AgentType.OpenAI;
-            return build_openai_request(workspace, model, domain, response_id, message);
+            return build_openai_request(workspace, model, domain, response_id, message, follow_up_message);
         case AgentType.Google;
-            return build_google_request(workspace, model, domain, response_id, message);
+            return build_google_request(workspace, model, domain, response_id, message, follow_up_message);
     }
 
     return empty_string;
@@ -1342,17 +1386,49 @@ string build_openai_function_call_results_request(Workspace* workspace, AgentMod
         }
     }
 
-    return build_openai_request(workspace, model, domain, response_id, function_call_outputs);
+    return build_openai_request(workspace, model, domain, response_id, empty_string, empty_string, function_call_outputs);
 }
 
-string build_openai_request(Workspace* workspace, AgentModel model, string domain, string response_id, string message = empty_string, Params<OpenAIResponseOutput> function_call_output) {
+string build_openai_request(Workspace* workspace, AgentModel model, string domain, string response_id, string message = empty_string, string follow_up_message = empty_string, Params<OpenAIResponseOutput> function_call_output) {
+    initial_messages: Array<OpenAIResponseOutput>[2];
+    initial_message_content: Array<OpenAIResponseOutputContent>[1];
+    follow_up_message_content: Array<OpenAIResponseOutputContent>[1];
+
     responses_request: OpenAIResponseRequest = {
         model = model.name;
         instructions = agent_system_instructions;
-        input = message;
-        input_array = function_call_output;
         stream = true;
         tools = tool_schemas;
+    }
+
+    if !string_is_empty(follow_up_message) && function_call_output.length == 0 {
+        clear_memory(initial_messages.data, initial_messages.length * size_of(OpenAIResponseOutput));
+
+        initial_message_content[0] = {
+            type = OpenAIResponseOutputContentType.input_text;
+            text = message;
+        }
+        follow_up_message_content[0] = {
+            type = OpenAIResponseOutputContentType.input_text;
+            text = follow_up_message;
+        }
+
+        initial_messages[0] = {
+            type = OpenAIResponseOutputType.message;
+            role = "user";
+            content = initial_message_content;
+        }
+        initial_messages[1] = {
+            type = OpenAIResponseOutputType.message;
+            role = "user";
+            content = follow_up_message_content;
+        }
+
+        responses_request.input_array = initial_messages;
+    }
+    else {
+        responses_request.input = message;
+        responses_request.input_array = function_call_output;
     }
 
     if !string_is_empty(response_id) {
@@ -1681,21 +1757,37 @@ string build_google_function_call_results_request(Workspace* workspace, AgentMod
         }
     }
 
-    return build_google_request(workspace, model, domain, response_id, function_call_results);
+    return build_google_request(workspace, model, domain, response_id, empty_string, empty_string, function_call_results);
 }
 
-string build_google_request(Workspace* workspace, AgentModel model, string domain, string response_id, string message = empty_string, Params<GoogleInteractionContent> function_call_results) {
+string build_google_request(Workspace* workspace, AgentModel model, string domain, string response_id, string message = empty_string, string follow_up_message = empty_string, Params<GoogleInteractionContent> function_call_results) {
+    initial_text_contents: Array<GoogleInteractionTextContent>[2];
+
     interaction_request: GoogleInteractionRequest = {
         model = model.name;
         system_instruction = agent_system_instructions;
-        input = message;
-        input_contents = function_call_results;
         generation_config = {
             thinking_summaries = GoogleInteractionThinkingSummaries.auto;
         }
         tools = tool_schemas;
         stream = true;
         store = true;
+    }
+
+    if !string_is_empty(follow_up_message) && function_call_results.length == 0 {
+        initial_text_contents[0] = {
+            type = GoogleInteractionContentType.text;
+            text = message;
+        }
+        initial_text_contents[1] = {
+            type = GoogleInteractionContentType.text;
+            text = follow_up_message;
+        }
+        interaction_request.input_text_contents = initial_text_contents;
+    }
+    else {
+        interaction_request.input = message;
+        interaction_request.input_contents = function_call_results;
     }
 
     if !string_is_empty(response_id) {
