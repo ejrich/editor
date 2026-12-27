@@ -84,8 +84,8 @@ string, bool read_file_text(Workspace* workspace, ReadFileArguments args, ReadFi
     text := read_buffer_lines(buffer, 1, buffer.line_count);
     semaphore_release(&workspace.buffers_mutex);
 
-    update_message := temp_string("Read '", args.file, "'\n");
-    add_to_agent_buffer(workspace, update_message);
+    update_message := temp_string("Read '", args.file, "'");
+    add_agent_tool_log(workspace, update_message);
 
     output = {
         success = true;
@@ -149,8 +149,8 @@ string, bool read_file_lines(Workspace* workspace, ReadFileLineArguments args, R
     text := read_buffer_lines(buffer, start_line, end_line);
     semaphore_release(&workspace.buffers_mutex);
 
-    update_message := format_string("Read '%' lines %-%\n", allocate, args.file, start_line, end_line);
-    add_to_agent_buffer(workspace, update_message);
+    update_message := format_string("Read '%' lines %-%", allocate, args.file, start_line, end_line);
+    add_agent_tool_log(workspace, update_message);
     free_allocation(update_message.data);
 
     output = {
@@ -204,8 +204,8 @@ string, bool create_file(Workspace* workspace, CreateFileArguments args, CreateF
 
     if !success return "{\"success\":false,\"error\":\"Unable to save file\"}", false;
 
-    update_message := format_string("Created '%' with % bytes\n", allocate, args.file_path, args.text.length);
-    add_to_agent_buffer(workspace, update_message);
+    update_message := format_string("Created '%' with % bytes", allocate, args.file_path, args.text.length);
+    add_agent_tool_log(workspace, update_message);
     free_allocation(update_message.data);
 
     output = {
@@ -367,8 +367,8 @@ string, bool write_file(Workspace* workspace, WriteFileArguments args, WriteFile
         return "{\"success\":false,\"error\":\"Unable to save file\"}", false;
     }
 
-    update_message := format_string("Wrote to '%' +% -%\n", allocate, args.file, output.lines_written, output.lines_deleted);
-    add_to_agent_buffer(workspace, update_message);
+    update_message := format_string("Wrote to '%' +% -%", allocate, args.file, output.lines_written, output.lines_deleted);
+    add_agent_tool_log(workspace, update_message);
     free_allocation(update_message.data);
 
     output.success = true;
@@ -469,8 +469,8 @@ string, bool rename_file(Workspace* workspace, RenameFileArguments args, RenameF
         }
     }
 
-    update_message := temp_string("Renamed '", args.file, "' to '", args.new_path, "'\n");
-    add_to_agent_buffer(workspace, update_message);
+    update_message := temp_string("Renamed '", args.file, "' to '", args.new_path, "'");
+    add_agent_tool_log(workspace, update_message);
 
     output = {
         success = true;
@@ -504,8 +504,8 @@ string, bool delete_file(Workspace* workspace, DeleteFileArguments args, DeleteF
 
     clear_deleted_workspace_buffer(workspace, args.file);
 
-    update_message := temp_string("Deleted '", args.file, "'\n");
-    add_to_agent_buffer(workspace, update_message);
+    update_message := temp_string("Deleted '", args.file, "'");
+    add_agent_tool_log(workspace, update_message);
 
     return "{\"success\":true}", false;
 }
@@ -522,14 +522,16 @@ struct FindFilesOutput {
 
 [tool, "Searches for files", read_only]
 string, bool find_files(Workspace* workspace, FindFilesArguments args, FindFilesOutput output) {
-    update_message := temp_string("Searching for files '", args.query, "'");
-    add_to_agent_buffer(workspace, update_message);
+    prefix := temp_string("Searching for files '", args.query, "'");
+    begin_agent_tool_log(workspace, prefix);
 
     output.results = find_files(workspace, args.query, 20);
 
-    update_message = format_string(" - Found % files\n", allocate, output.results.length);
-    add_to_agent_buffer(workspace, update_message);
-    free_allocation(update_message.data);
+    suffix := format_string(" - Found % files", allocate, output.results.length);
+    full_message := format_string("Searching for files '%' - Found % files", allocate, args.query, output.results.length);
+    finish_agent_tool_log(workspace, full_message, suffix);
+    free_allocation(suffix.data);
+    free_allocation(full_message.data);
 
     output_json := serialize_json(output);
 
@@ -566,14 +568,16 @@ struct SearchResult {
 
 [tool, "Searches for text", read_only]
 string, bool search_for_text(Workspace* workspace, SearchArguments args, SearchOutput output) {
-    update_message := temp_string("Searching for text '", args.query, "'");
-    add_to_agent_buffer(workspace, update_message);
+    prefix := temp_string("Searching for text '", args.query, "'");
+    begin_agent_tool_log(workspace, prefix);
 
     output.results = search_for_text(workspace, args.filter, args.query, 20);
 
-    update_message = format_string(" - Found % results\n", allocate, output.results.length);
-    add_to_agent_buffer(workspace, update_message);
-    free_allocation(update_message.data);
+    suffix := format_string(" - Found % results", allocate, output.results.length);
+    full_message := format_string("Searching for text '%' - Found % results", allocate, args.query, output.results.length);
+    finish_agent_tool_log(workspace, full_message, suffix);
+    free_allocation(suffix.data);
+    free_allocation(full_message.data);
 
     output_json := serialize_json(output);
 
@@ -598,12 +602,362 @@ struct StatusCheckOutput {
 
 [tool, "Give the user a status update", read_only]
 string, bool status_check(Workspace* workspace, StatusCheckArguments args, StatusCheckOutput output) {
-    add_to_agent_buffer(workspace, args.message);
-    add_agent_buffer_new_lines(workspace, 2);
+    add_agent_status_message(workspace, args.message);
     return "{\"completed\":true}", false;
 }
 
+struct LoadSkillArguments {
+    ["The name of the skill to load"]
+    name: string;
+}
+
+struct LoadSkillOutput {
+    ["If the skill was able to be loaded"]
+    success: bool;
+    ["The name of the skill that was loaded"]
+    name: string;
+    ["The path to the skill directory"]
+    directory: string;
+    ["The contents of the skill's SKILL.md file"]
+    text: string;
+    ["Error message if unable to load the skill"]
+    error: string;
+}
+
+[tool, "Loads the full instructions for an available skill by name", read_only]
+string, bool load_skill(Workspace* workspace, LoadSkillArguments args, LoadSkillOutput output) {
+    if string_is_empty(args.name) return "{\"success\":false,\"error\":\"Skill name is required\"}", false;
+
+    found, skill_directory, skill_contents := read_skill_contents(workspace, args.name);
+    if !found return "{\"success\":false,\"error\":\"Skill not found\"}", false;
+    defer free_allocation(skill_contents.data);
+
+    update_message := temp_string("Loaded skill '", args.name, "'");
+    add_agent_tool_log(workspace, update_message);
+
+    output = {
+        success = true;
+        name = args.name;
+        directory = skill_directory;
+        text = skill_contents;
+    }
+
+    output_json := serialize_json(output);
+    return output_json, true;
+}
+
+string build_available_skills_prompt(Workspace* workspace) {
+    directories: Array<string>[2];
+    directory_count := get_skill_search_directories(workspace, directories);
+    if directory_count == 0 return empty_string;
+
+    skills: Array<SkillMetadata>;
+    defer {
+        each skill in skills {
+            if !string_is_empty(skill.name) free_allocation(skill.name.data);
+            if !string_is_empty(skill.description) free_allocation(skill.description.data);
+        }
+        if skills.length free_allocation(skills.data);
+    }
+
+    each i in directory_count {
+        skills_directory := directories[i];
+        iterator: DirectoryIterator;
+        if !start_directory_search(&iterator, skills_directory) continue;
+
+        entry_name: string;
+        is_entry_directory: bool;
+        while get_next_directory_entry(&iterator, &entry_name, &is_entry_directory) {
+            if !is_entry_directory || entry_name == "." || entry_name == ".." continue;
+
+            skill_file_path := temp_string(skills_directory, "/", entry_name, "/SKILL.md");
+            if !file_exists(skill_file_path) || is_directory(skill_file_path) continue;
+
+            read_success, file_contents := read_file(skill_file_path, allocate);
+            if !read_success continue;
+
+            skill_name, skill_description := parse_skill_frontmatter(file_contents, entry_name);
+            if file_contents.data != null free_allocation(file_contents.data);
+
+            if string_is_empty(skill_name) {
+                if !string_is_empty(skill_description) free_allocation(skill_description.data);
+                continue;
+            }
+
+            duplicate := false;
+            each existing_skill in skills {
+                if existing_skill.name == skill_name {
+                    duplicate = true;
+                    break;
+                }
+            }
+
+            if duplicate {
+                free_allocation(skill_name.data);
+                if !string_is_empty(skill_description) free_allocation(skill_description.data);
+                continue;
+            }
+
+            entry: SkillMetadata = {
+                name = skill_name;
+                description = skill_description;
+            }
+            array_insert(&skills, entry, allocate, reallocate);
+        }
+
+        finish_directory_search(&iterator);
+    }
+
+    if skills.length == 0 return empty_string;
+
+    header := "Available skills (call load_skill with the skill name when a skill is relevant to the task):\n"; #const
+    total_length: u64 = header.length;
+    each skill, i in skills {
+        total_length += 2 + skill.name.length; // "- <name>"
+        if !string_is_empty(skill.description) {
+            total_length += 2 + skill.description.length; // ": <description>"
+        }
+        if i + 1 < skills.length {
+            total_length += 1; // "\n"
+        }
+    }
+
+    output_buffer := cast(u8*, allocate(total_length));
+    offset: u64 = 0;
+    memory_copy(output_buffer, header.data, header.length);
+    offset += header.length;
+
+    each skill, i in skills {
+        output_buffer[offset++] = '-';
+        output_buffer[offset++] = ' ';
+        memory_copy(output_buffer + offset, skill.name.data, skill.name.length);
+        offset += skill.name.length;
+
+        if !string_is_empty(skill.description) {
+            output_buffer[offset++] = ':';
+            output_buffer[offset++] = ' ';
+            memory_copy(output_buffer + offset, skill.description.data, skill.description.length);
+            offset += skill.description.length;
+        }
+
+        if i + 1 < skills.length {
+            output_buffer[offset++] = '\n';
+        }
+    }
+
+    result: string = { length = offset; data = output_buffer; }
+    return result;
+}
+
 #private
+
+struct SkillMetadata {
+    name: string;
+    description: string;
+}
+
+int get_skill_search_directories(Workspace* workspace, Array<string> directories) #inline {
+    count := 0;
+    if !string_is_empty(workspace.directory) {
+        directories[count++] = temp_string(workspace.directory, "/.agents/skills");
+    }
+    if !string_is_empty(home_directory) {
+        directories[count++] = temp_string(home_directory, "/.agents/skills");
+    }
+    return count;
+}
+
+bool is_valid_skill_directory_name(string name) {
+    if string_is_empty(name) return false;
+    if name == "." || name == ".." return false;
+
+    each i in name.length {
+        char := name[i];
+        if char == 0 || char == '/' || char == '\\' || char == ':' return false;
+    }
+
+    return true;
+}
+
+bool, string, string read_skill_contents(Workspace* workspace, string requested_name) {
+    directories: Array<string>[2];
+    directory_count := get_skill_search_directories(workspace, directories);
+    if directory_count == 0 return false, empty_string, empty_string;
+
+    can_check_direct := is_valid_skill_directory_name(requested_name);
+
+    each i in directory_count {
+        skills_directory := directories[i];
+
+        if can_check_direct {
+            direct_directory := temp_string(skills_directory, "/", requested_name);
+            direct_file_path := temp_string(direct_directory, "/SKILL.md");
+            if file_exists(direct_file_path) && !is_directory(direct_file_path) {
+                found, file_contents := read_file(direct_file_path, allocate);
+                if found {
+                    return true, direct_directory, file_contents;
+                }
+            }
+        }
+
+        iterator: DirectoryIterator;
+        if !start_directory_search(&iterator, skills_directory) continue;
+
+        entry_name: string;
+        is_entry_directory: bool;
+        while get_next_directory_entry(&iterator, &entry_name, &is_entry_directory) {
+            if !is_entry_directory || entry_name == "." || entry_name == ".." continue;
+
+            skill_directory := temp_string(skills_directory, "/", entry_name);
+            skill_file_path := temp_string(skill_directory, "/SKILL.md");
+            if !file_exists(skill_file_path) || is_directory(skill_file_path) continue;
+
+            found, file_contents := read_file(skill_file_path, allocate);
+            if !found continue;
+
+            skill_name, skill_description := parse_skill_frontmatter(file_contents, entry_name);
+            matched := skill_name == requested_name;
+
+            if !string_is_empty(skill_name) free_allocation(skill_name.data);
+            if !string_is_empty(skill_description) free_allocation(skill_description.data);
+
+            if matched {
+                finish_directory_search(&iterator);
+                return true, skill_directory, file_contents;
+            }
+
+            if file_contents.data != null free_allocation(file_contents.data);
+        }
+
+        finish_directory_search(&iterator);
+    }
+
+    return false, empty_string, empty_string;
+}
+
+string trim_skill_value(string value) {
+    start: u64 = 0;
+    end := value.length;
+
+    while start < end && is_whitespace(value[start]) {
+        start++;
+    }
+    while end > start && is_whitespace(value[end - 1]) {
+        end--;
+    }
+
+    trimmed: string = { length = end - start; data = value.data + start; }
+    if trimmed.length >= 2 {
+        first := trimmed[0];
+        last := trimmed[trimmed.length - 1];
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            trimmed.data += 1;
+            trimmed.length -= 2;
+        }
+    }
+
+    return trimmed;
+}
+
+string, string parse_skill_frontmatter(string file_contents, string fallback_name) {
+    parsed_name := empty_string;
+    parsed_description := empty_string;
+
+    pos: u64 = 0;
+    if file_contents.length >= 3 && file_contents[0] == 0xEF && file_contents[1] == 0xBB && file_contents[2] == 0xBF {
+        pos = 3;
+    }
+
+    first_line_end := pos;
+    while first_line_end < file_contents.length && file_contents[first_line_end] != '\n' {
+        first_line_end++;
+    }
+    first_line: string = { length = first_line_end - pos; data = file_contents.data + pos; }
+    if trim_skill_value(first_line) == "---" {
+        pos = first_line_end;
+        if pos < file_contents.length && file_contents[pos] == '\n' pos++;
+
+        reading_multiline_description := false;
+        multiline_description: Array<u8>;
+        multiline_description_length: u64 = 0;
+        defer if multiline_description.length free_allocation(multiline_description.data);
+
+        while pos < file_contents.length {
+            line_start := pos;
+            while pos < file_contents.length && file_contents[pos] != '\n' {
+                pos++;
+            }
+            line_end := pos;
+            if line_end > line_start && file_contents[line_end - 1] == '\r' {
+                line_end--;
+            }
+            if pos < file_contents.length && file_contents[pos] == '\n' {
+                pos++;
+            }
+
+            line: string = { length = line_end - line_start; data = file_contents.data + line_start; }
+            trimmed_line := trim_skill_value(line);
+            if trimmed_line == "---" || trimmed_line == "..." {
+                break;
+            }
+
+            if reading_multiline_description {
+                if line.length > 0 && (line[0] == ' ' || line[0] == '\t') {
+                    if !string_is_empty(trimmed_line) {
+                        extra := trimmed_line.length;
+                        if multiline_description_length > 0 extra += 1;
+                        needed := multiline_description_length + extra;
+                        if multiline_description.length < needed {
+                            new_size := (needed / 256 + 1) * 256;
+                            resize_buffer(&multiline_description, new_size);
+                        }
+                        if multiline_description_length > 0 {
+                            multiline_description[multiline_description_length++] = ' ';
+                        }
+                        memory_copy(multiline_description.data + multiline_description_length, trimmed_line.data, trimmed_line.length);
+                        multiline_description_length += trimmed_line.length;
+                    }
+                    continue;
+                }
+                else {
+                    reading_multiline_description = false;
+                }
+            }
+
+            if starts_with(line, "name:") {
+                raw_value: string = { length = line.length - 5; data = line.data + 5; }
+                value := trim_skill_value(raw_value);
+                if !string_is_empty(value) {
+                    if !string_is_empty(parsed_name) free_allocation(parsed_name.data);
+                    parsed_name = copy_string(value);
+                }
+            }
+            else if starts_with(line, "description:") {
+                raw_value: string = { length = line.length - 12; data = line.data + 12; }
+                value := trim_skill_value(raw_value);
+                if string_is_empty(value) || value == ">" || value == "|" || value == ">-" || value == "|-" {
+                    reading_multiline_description = true;
+                    multiline_description_length = 0;
+                }
+                else {
+                    if !string_is_empty(parsed_description) free_allocation(parsed_description.data);
+                    parsed_description = copy_string(value);
+                }
+            }
+        }
+
+        if string_is_empty(parsed_description) && multiline_description_length > 0 {
+            description_view: string = { length = multiline_description_length; data = multiline_description.data; }
+            parsed_description = copy_string(description_view);
+        }
+    }
+
+    if string_is_empty(parsed_name) && !string_is_empty(fallback_name) {
+        parsed_name = copy_string(fallback_name);
+    }
+
+    return parsed_name, parsed_description;
+}
 
 bool is_valid_workspace_relative_path(string relative_path) {
     if string_is_empty(relative_path) return false;

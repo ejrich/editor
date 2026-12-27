@@ -12,7 +12,7 @@ application_name := "Editor";
 executable_name := "editor";
 
 #run {
-    set_executable_name(executable_name);
+    set_output_name(executable_name);
     set_output_directory("../run_tree");
     set_output_type_table(OutputTypeTableConfiguration.Used);
 

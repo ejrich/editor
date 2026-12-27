@@ -69,6 +69,7 @@ struct AgentData {
     previous_response_id: string;
     title: string;
     messages: Array<AgentMessage>;
+    last_buffer_message_type: AgentMessageType;
     context: u32;
     cancel: bool;
     request_mutex: Semaphore;
@@ -89,6 +90,7 @@ enum AgentMessageType {
     User = 1;
     Thinking;
     Response;
+    Tool;
 }
 
 reset_agent_data(Workspace* workspace) {
@@ -122,6 +124,7 @@ reset_agent_data(Workspace* workspace) {
 
     workspace.agent_data = {
         provider_index = -1;
+        last_buffer_message_type = cast(AgentMessageType, 0);
         context = 0;
         status = AgentStatus.Ready;
         request_in_progress = false;
@@ -185,7 +188,8 @@ bool send_agent_buffer_message() {
         line = line.next;
     }
 
-    add_agent_buffer_new_lines(workspace, 2);
+    workspace.agent_data.last_buffer_message_type = AgentMessageType.User;
+    ensure_agent_buffer_separator(workspace);
     buffer.read_only = true;
     workspace.agent_data.request_in_progress = true;
     clear_buffer_changes(buffer);
@@ -221,13 +225,7 @@ send_agent_message(int thread, JobData data) {
     workspace.agent_data.request_in_progress = true;
     clear_buffer_changes(&workspace.agent_data.buffer);
     defer {
-        end_line := get_buffer_line(&workspace.agent_data.buffer, workspace.agent_data.buffer.line_count - 1);
-        if end_line.length > 0 {
-            add_agent_buffer_new_lines(workspace, 2);
-        }
-        else if end_line.previous != null && end_line.previous.length > 0 {
-            add_agent_buffer_new_lines(workspace, 1);
-        }
+        ensure_agent_buffer_separator(workspace);
         workspace.agent_data.buffer.write_start_line = workspace.agent_data.buffer.line_count - 1;
         workspace.agent_data.buffer.read_only = false;
     }
@@ -241,18 +239,15 @@ send_agent_message(int thread, JobData data) {
     }
     use_ssl, domain, port := parse_url(model_settings.url);
 
-    agents_instructions := empty_string;
+    initial_context := empty_string;
     if string_is_empty(workspace.agent_data.previous_response_id) {
-        found_agents_file, loaded_instructions := read_workspace_agents_file(workspace);
-        if found_agents_file {
-            agents_instructions = loaded_instructions;
-        }
+        initial_context = build_initial_agent_context(workspace);
     }
 
-    request_text := build_agent_request(workspace, model, domain, workspace.agent_data.previous_response_id, message, agents_instructions);
+    request_text := build_agent_request(workspace, model, domain, workspace.agent_data.previous_response_id, message, initial_context);
 
-    if !string_is_empty(agents_instructions) {
-        free_allocation(agents_instructions.data);
+    if !string_is_empty(initial_context) {
+        free_allocation(initial_context.data);
     }
 
     if string_is_empty(request_text) {
@@ -449,7 +444,70 @@ add_agent_buffer_new_lines(Workspace* workspace, u32 count) {
         end_line = add_new_line(null, buffer, end_line, false, false);
     }
 
+    calculate_line_digits(buffer);
     adjust_agent_window(workspace, end_line, original_line, original_line_count);
+}
+
+ensure_agent_buffer_new_line(Workspace* workspace) {
+    buffer := &workspace.agent_data.buffer;
+    end_line := get_buffer_line(buffer, buffer.line_count - 1);
+    if end_line.length > 0 {
+        add_agent_buffer_new_lines(workspace, 1);
+    }
+}
+
+ensure_agent_buffer_separator(Workspace* workspace) {
+    buffer := &workspace.agent_data.buffer;
+    end_line := get_buffer_line(buffer, buffer.line_count - 1);
+    if end_line.length > 0 {
+        add_agent_buffer_new_lines(workspace, 2);
+    }
+    else if end_line.previous != null && end_line.previous.length > 0 {
+        end_line.flags = BufferLineFlags.None;
+        add_agent_buffer_new_lines(workspace, 1);
+    }
+}
+
+prepare_agent_buffer_for_message(Workspace* workspace, AgentMessageType message_type) {
+    if workspace.agent_data.last_buffer_message_type != cast(AgentMessageType, 0) {
+        if workspace.agent_data.last_buffer_message_type == AgentMessageType.Tool && message_type == AgentMessageType.Tool {
+            ensure_agent_buffer_new_line(workspace);
+        }
+        else if workspace.agent_data.last_buffer_message_type != message_type {
+            ensure_agent_buffer_separator(workspace);
+        }
+    }
+    workspace.agent_data.last_buffer_message_type = message_type;
+}
+
+add_agent_tool_log(Workspace* workspace, string text) {
+    if string_is_empty(text) return;
+    prepare_agent_buffer_for_message(workspace, AgentMessageType.Tool);
+    add_to_agent_buffer(workspace, text);
+    add_agent_message(workspace, AgentMessageType.Tool, text);
+}
+
+begin_agent_tool_log(Workspace* workspace, string prefix) {
+    if string_is_empty(prefix) return;
+    prepare_agent_buffer_for_message(workspace, AgentMessageType.Tool);
+    add_to_agent_buffer(workspace, prefix);
+}
+
+finish_agent_tool_log(Workspace* workspace, string full_message, string suffix) {
+    if !string_is_empty(suffix) {
+        add_to_agent_buffer(workspace, suffix);
+    }
+    if !string_is_empty(full_message) {
+        add_agent_message(workspace, AgentMessageType.Tool, full_message);
+    }
+}
+
+add_agent_status_message(Workspace* workspace, string text) {
+    if string_is_empty(text) return;
+    prepare_agent_buffer_for_message(workspace, AgentMessageType.Response);
+    add_to_agent_buffer(workspace, text);
+    add_agent_message(workspace, AgentMessageType.Response, text);
+    ensure_agent_buffer_separator(workspace);
 }
 
 add_to_agent_buffer(Workspace* workspace, string text, BufferLineFlags flags = BufferLineFlags.None) {
@@ -931,6 +989,27 @@ string get_agent_instructions(AgentMode mode) #inline {
     }
 
     return temp_string(agent_system_instructions, mode_instructions);
+}
+
+string build_initial_agent_context(Workspace* workspace) {
+    found_agents_file, agents_instructions := read_workspace_agents_file(workspace);
+    skills_prompt := build_available_skills_prompt(workspace);
+
+    if !found_agents_file return skills_prompt;
+    if string_is_empty(skills_prompt) return agents_instructions;
+
+    defer free_allocation(agents_instructions.data);
+    defer free_allocation(skills_prompt.data);
+
+    total_length := agents_instructions.length + 2 + skills_prompt.length;
+    combined_buffer := cast(u8*, allocate(total_length));
+    memory_copy(combined_buffer, agents_instructions.data, agents_instructions.length);
+    combined_buffer[agents_instructions.length] = '\n';
+    combined_buffer[agents_instructions.length + 1] = '\n';
+    memory_copy(combined_buffer + agents_instructions.length + 2, skills_prompt.data, skills_prompt.length);
+
+    combined: string = { length = total_length; data = combined_buffer; }
+    return combined;
 }
 
 agents_instructions_prefix := "Instructions from AGENTS.md:\n\n"; #const
@@ -1518,14 +1597,20 @@ parse_openai_response(Workspace* workspace, string body, AgentResponseState* sta
                 each content in output.content {
                     switch content.type {
                         case OpenAIResponseOutputContentType.output_text; {
-                            add_to_agent_buffer(workspace, content.text);
-                            add_agent_buffer_new_lines(workspace, 1);
-                            add_agent_message(workspace, AgentMessageType.Response, content.text);
+                            if !string_is_empty(content.text) {
+                                prepare_agent_buffer_for_message(workspace, AgentMessageType.Response);
+                                add_to_agent_buffer(workspace, content.text);
+                                ensure_agent_buffer_separator(workspace);
+                                add_agent_message(workspace, AgentMessageType.Response, content.text);
+                            }
                         }
                         case OpenAIResponseOutputContentType.reasoning_text; {
-                            add_to_agent_buffer(workspace, content.text, BufferLineFlags.Thinking);
-                            add_agent_buffer_new_lines(workspace, 2);
-                            add_agent_message(workspace, AgentMessageType.Thinking, content.text);
+                            if !string_is_empty(content.text) {
+                                prepare_agent_buffer_for_message(workspace, AgentMessageType.Thinking);
+                                add_to_agent_buffer(workspace, content.text, BufferLineFlags.Thinking);
+                                ensure_agent_buffer_separator(workspace);
+                                add_agent_message(workspace, AgentMessageType.Thinking, content.text);
+                            }
                         }
                     }
                 }
@@ -1570,19 +1655,25 @@ parse_openai_stream_chunk(Workspace* workspace, string chunk, AgentResponseState
                 }
             }
             case OpenAIResponseEvent.ReasoningTextDelta; {
-                workspace.agent_data.status = AgentStatus.Thinking;
-                add_to_agent_buffer(workspace, event_data.delta, BufferLineFlags.Thinking);
-                append_pending_message(workspace, state, AgentMessageType.Thinking, event_data.delta);
+                if !string_is_empty(event_data.delta) {
+                    workspace.agent_data.status = AgentStatus.Thinking;
+                    prepare_agent_buffer_for_message(workspace, AgentMessageType.Thinking);
+                    add_to_agent_buffer(workspace, event_data.delta, BufferLineFlags.Thinking);
+                    append_pending_message(workspace, state, AgentMessageType.Thinking, event_data.delta);
+                }
             }
             case OpenAIResponseEvent.OutputTextDelta; {
-                workspace.agent_data.status = AgentStatus.Outputting;
-                add_to_agent_buffer(workspace, event_data.delta);
-                append_pending_message(workspace, state, AgentMessageType.Response, event_data.delta);
+                if !string_is_empty(event_data.delta) {
+                    workspace.agent_data.status = AgentStatus.Outputting;
+                    prepare_agent_buffer_for_message(workspace, AgentMessageType.Response);
+                    add_to_agent_buffer(workspace, event_data.delta);
+                    append_pending_message(workspace, state, AgentMessageType.Response, event_data.delta);
+                }
             }
             case OpenAIResponseEvent.ReasoningTextDone; {
                 flush_pending_message(workspace, state);
                 workspace.agent_data.status = AgentStatus.ThinkingComplete;
-                add_agent_buffer_new_lines(workspace, 2);
+                ensure_agent_buffer_separator(workspace);
                 trigger_window_update();
             }
             case OpenAIResponseEvent.OutputTextDone; {
@@ -1604,8 +1695,6 @@ parse_openai_stream_chunk(Workspace* workspace, string chunk, AgentResponseState
                 allocate_strings(&event_data.response.id);
                 state.response_id = event_data.response.id;
                 workspace.agent_data.context = event_data.response.usage.total_tokens;
-                if state.function_calls.length == 0
-                    add_agent_buffer_new_lines(workspace, 1);
             }
         }
     }
@@ -1881,14 +1970,16 @@ parse_google_response(Workspace* workspace, string body, AgentResponseState* sta
         switch step.type {
             case GoogleInteractionStepType.model_output; {
                 if !string_is_empty(step.text) {
+                    prepare_agent_buffer_for_message(workspace, AgentMessageType.Response);
                     add_to_agent_buffer(workspace, step.text);
-                    add_agent_buffer_new_lines(workspace, 1);
+                    ensure_agent_buffer_separator(workspace);
                     add_agent_message(workspace, AgentMessageType.Response, step.text);
                 }
                 each content in step.content {
                     if content.type == GoogleInteractionContentType.text && !string_is_empty(content.text) {
+                        prepare_agent_buffer_for_message(workspace, AgentMessageType.Response);
                         add_to_agent_buffer(workspace, content.text);
-                        add_agent_buffer_new_lines(workspace, 1);
+                        ensure_agent_buffer_separator(workspace);
                         add_agent_message(workspace, AgentMessageType.Response, content.text);
                     }
                     if content.summary.length {
@@ -1898,20 +1989,23 @@ parse_google_response(Workspace* workspace, string body, AgentResponseState* sta
             }
             case GoogleInteractionStepType.thought; {
                 if !string_is_empty(step.text) {
+                    prepare_agent_buffer_for_message(workspace, AgentMessageType.Thinking);
                     add_to_agent_buffer(workspace, step.text, BufferLineFlags.Thinking);
-                    add_agent_buffer_new_lines(workspace, 2);
+                    ensure_agent_buffer_separator(workspace);
                     add_agent_message(workspace, AgentMessageType.Thinking, step.text);
                 }
                 each content in step.content {
                     if !string_is_empty(content.text) {
+                        prepare_agent_buffer_for_message(workspace, AgentMessageType.Thinking);
                         add_to_agent_buffer(workspace, content.text, BufferLineFlags.Thinking);
-                        add_agent_buffer_new_lines(workspace, 2);
+                        ensure_agent_buffer_separator(workspace);
                         add_agent_message(workspace, AgentMessageType.Thinking, content.text);
                     }
                     each summary in content.summary {
                         if !string_is_empty(summary.text) {
+                            prepare_agent_buffer_for_message(workspace, AgentMessageType.Thinking);
                             add_to_agent_buffer(workspace, summary.text, BufferLineFlags.Thinking);
-                            add_agent_buffer_new_lines(workspace, 2);
+                            ensure_agent_buffer_separator(workspace);
                             add_agent_message(workspace, AgentMessageType.Thinking, summary.text);
                         }
                     }
@@ -1950,21 +2044,24 @@ parse_google_response(Workspace* workspace, string body, AgentResponseState* sta
         switch output.type {
             case GoogleInteractionContentType.text; {
                 if !string_is_empty(output.text) {
+                    prepare_agent_buffer_for_message(workspace, AgentMessageType.Response);
                     add_to_agent_buffer(workspace, output.text);
-                    add_agent_buffer_new_lines(workspace, 1);
+                    ensure_agent_buffer_separator(workspace);
                     add_agent_message(workspace, AgentMessageType.Response, output.text);
                 }
             }
             case GoogleInteractionContentType.thought; {
                 if !string_is_empty(output.text) {
+                    prepare_agent_buffer_for_message(workspace, AgentMessageType.Thinking);
                     add_to_agent_buffer(workspace, output.text, BufferLineFlags.Thinking);
-                    add_agent_buffer_new_lines(workspace, 2);
+                    ensure_agent_buffer_separator(workspace);
                     add_agent_message(workspace, AgentMessageType.Thinking, output.text);
                 }
                 each summary in output.summary {
                     if !string_is_empty(summary.text) {
+                        prepare_agent_buffer_for_message(workspace, AgentMessageType.Thinking);
                         add_to_agent_buffer(workspace, summary.text, BufferLineFlags.Thinking);
-                        add_agent_buffer_new_lines(workspace, 2);
+                        ensure_agent_buffer_separator(workspace);
                         add_agent_message(workspace, AgentMessageType.Thinking, summary.text);
                     }
                 }
@@ -2078,6 +2175,7 @@ parse_google_stream_chunk(Workspace* workspace, string chunk, AgentResponseState
                             if string_is_empty(thought_text) thought_text = event_data.delta.text;
                             if !string_is_empty(thought_text) {
                                 workspace.agent_data.status = AgentStatus.Thinking;
+                                prepare_agent_buffer_for_message(workspace, AgentMessageType.Thinking);
                                 add_to_agent_buffer(workspace, thought_text, BufferLineFlags.Thinking);
                                 append_pending_message(workspace, state, AgentMessageType.Thinking, thought_text);
                             }
@@ -2085,6 +2183,7 @@ parse_google_stream_chunk(Workspace* workspace, string chunk, AgentResponseState
                         case GoogleInteractionDeltaType.text; {
                             if !string_is_empty(event_data.delta.text) {
                                 workspace.agent_data.status = AgentStatus.Outputting;
+                                prepare_agent_buffer_for_message(workspace, AgentMessageType.Response);
                                 add_to_agent_buffer(workspace, event_data.delta.text);
                                 append_pending_message(workspace, state, AgentMessageType.Response, event_data.delta.text);
                             }
@@ -2160,7 +2259,7 @@ parse_google_stream_chunk(Workspace* workspace, string chunk, AgentResponseState
                     flush_pending_message(workspace, state);
                     if workspace.agent_data.status == AgentStatus.Thinking {
                         workspace.agent_data.status = AgentStatus.ThinkingComplete;
-                        add_agent_buffer_new_lines(workspace, 2);
+                        ensure_agent_buffer_separator(workspace);
                         trigger_window_update();
                     }
 
@@ -2232,8 +2331,6 @@ parse_google_stream_chunk(Workspace* workspace, string chunk, AgentResponseState
                         state.response_id = event_data.interaction.id;
                     }
                     workspace.agent_data.context = event_data.interaction.usage.total_tokens;
-                    if state.function_calls.length == 0
-                        add_agent_buffer_new_lines(workspace, 1);
                 }
                 case GoogleInteractionEvent.Error; {
                     if !string_is_empty(event_data.error.message) {
@@ -2530,6 +2627,7 @@ struct AgentSessionEntry {
     session_id: string;
     file_path: string;
     title: string;
+    last_modified: u64;
 }
 
 sessions_mutex: Semaphore;
@@ -2616,9 +2714,22 @@ load_sessions_list() {
             session_id = copy_string(file_name);
             file_path = allocated_file_path;
             title = copy_string(title);
+            last_modified = file_get_last_modified(allocated_file_path);
         }
 
         array_insert(&session_list_entries, entry, allocate, reallocate);
+    }
+
+    if session_list_entries.length > 1 {
+        each i in 1..session_list_entries.length - 1 {
+            current := session_list_entries[i];
+            j := i;
+            while j > 0 && session_list_entries[j - 1].last_modified < current.last_modified {
+                session_list_entries[j] = session_list_entries[j - 1];
+                j--;
+            }
+            session_list_entries[j] = current;
+        }
     }
 
     if !string_is_empty(workspace.agent_data.session_id) {
@@ -2678,6 +2789,13 @@ change_session_filter(string filter) {
     }
 }
 
+append_agent_buffer_new_line(Buffer* buffer) {
+    end_line := get_buffer_line(buffer, buffer.line_count - 1);
+    if end_line.length > 0 {
+        add_new_line(null, buffer, end_line, false, false);
+    }
+}
+
 append_agent_buffer_separator(Buffer* buffer) {
     end_line := get_buffer_line(buffer, buffer.line_count - 1);
     if end_line.length > 0 {
@@ -2690,9 +2808,14 @@ append_agent_buffer_separator(Buffer* buffer) {
     }
 }
 
-append_agent_buffer_message(Buffer* buffer, AgentMessageType message_type, string text, bool* has_messages) {
-    if *has_messages {
-        append_agent_buffer_separator(buffer);
+append_agent_buffer_message(Buffer* buffer, AgentMessageType message_type, string text, AgentMessageType* previous_message_type) {
+    if *previous_message_type != cast(AgentMessageType, 0) {
+        if *previous_message_type == AgentMessageType.Tool && message_type == AgentMessageType.Tool {
+            append_agent_buffer_new_line(buffer);
+        }
+        else {
+            append_agent_buffer_separator(buffer);
+        }
     }
 
     flags := BufferLineFlags.None;
@@ -2700,10 +2823,11 @@ append_agent_buffer_message(Buffer* buffer, AgentMessageType message_type, strin
         case AgentMessageType.User;     flags = BufferLineFlags.Message;
         case AgentMessageType.Thinking; flags = BufferLineFlags.Thinking;
         case AgentMessageType.Response; flags = BufferLineFlags.None;
+        case AgentMessageType.Tool;     flags = BufferLineFlags.None;
     }
 
     add_text_to_end_of_buffer(buffer, text, false, flags);
-    *has_messages = true;
+    *previous_message_type = message_type;
 }
 
 load_session_preview(int thread, JobData data) {
@@ -2734,7 +2858,7 @@ load_session_preview(int thread, JobData data) {
     preview_buffer.lines = allocate_line();
     preview_buffer.last_line = preview_buffer.lines;
 
-    has_messages := false;
+    previous_message_type := cast(AgentMessageType, 0);
     offset: u64 = session_file_header_size;
     tag: SessionFieldTag;
     payload: u8*;
@@ -2744,7 +2868,7 @@ load_session_preview(int thread, JobData data) {
         if tag == SessionFieldTag.Message && payload_length >= 1 {
             message_type := cast(AgentMessageType, payload[0]);
             message_text: string = { length = payload_length - 1; data = payload + 1; }
-            append_agent_buffer_message(preview_buffer, message_type, message_text, &has_messages);
+            append_agent_buffer_message(preview_buffer, message_type, message_text, &previous_message_type);
         }
     }
 
@@ -2791,7 +2915,7 @@ select_session(int key) {
     saved_type: AgentType;
     saved_model := empty_string;
     messages_capacity: u64 = 0;
-    has_messages := false;
+    previous_message_type := cast(AgentMessageType, 0);
 
     offset: u64 = session_file_header_size;
     tag: SessionFieldTag;
@@ -2856,15 +2980,16 @@ select_session(int key) {
                         else {
                             array_insert(&workspace.agent_data.messages, entry, allocate, reallocate);
                         }
-                        append_agent_buffer_message(&workspace.agent_data.buffer, message_type, message_text, &has_messages);
+                        append_agent_buffer_message(&workspace.agent_data.buffer, message_type, message_text, &previous_message_type);
                     }
                 }
             }
         }
     }
 
-    if has_messages {
+    if previous_message_type != cast(AgentMessageType, 0) {
         append_agent_buffer_separator(&workspace.agent_data.buffer);
+        workspace.agent_data.last_buffer_message_type = previous_message_type;
     }
     calculate_line_digits(&workspace.agent_data.buffer);
 
