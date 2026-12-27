@@ -1,4 +1,6 @@
 struct LocalSettings {
+    build_command: string;
+    release_build_command: string;
     debug_command: string;
     source_control: SourceControl;
 

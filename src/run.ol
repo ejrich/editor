@@ -63,6 +63,39 @@ run_command_silent(string command) {
     execute_command(command, &process, null);
 }
 
+bool, int, string run_command_capture(string command, string directory) {
+    process: ProcessData;
+    exit_code: int;
+
+    started := start_command(command, directory, &process, false, false);
+    if !started return false, 0, empty_string;
+
+    output_buffer: Array<u8>;
+    output_length: u64 = 0;
+
+    read_buffer: CArray<u8>[1024];
+    while true {
+        success, text := read_from_output_pipe(&process, &read_buffer, read_buffer.length);
+        if !success break;
+
+        if text.length > 0 {
+            needed := output_length + text.length;
+            if output_buffer.length < needed {
+                new_size := (needed / 4096 + 1) * 4096;
+                resize_buffer(&output_buffer, new_size);
+            }
+
+            memory_copy(output_buffer.data + output_length, text.data, text.length);
+            output_length = needed;
+        }
+    }
+
+    close_process_and_get_exit_code(&process, &exit_code);
+
+    output: string = { length = output_length; data = output_buffer.data; }
+    return true, exit_code, output;
+}
+
 struct RunData {
     buffer: Buffer = { read_only = true; title = get_run_buffer_title; }
     buffer_window: BufferWindow;

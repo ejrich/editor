@@ -606,6 +606,76 @@ string, bool status_check(Workspace* workspace, StatusCheckArguments args, Statu
     return "{\"completed\":true}", false;
 }
 
+struct BuildArguments {
+    ["Whether to run the release build command instead of the default build command"]
+    release: bool;
+}
+
+struct BuildOutput {
+    ["If the build command succeeded"]
+    success: bool;
+    ["The exit code returned by the build command"]
+    exit_code: int;
+    ["The output from running the build command"]
+    output: string;
+    ["Error message if the build command could not be run"]
+    error: string;
+}
+
+[tool, "Runs the workspace build_command or release_build_command from localsettings"]
+string, bool build(Workspace* workspace, BuildArguments args, BuildOutput output) {
+    build_command := workspace.local_settings.build_command;
+    if args.release {
+        build_command = workspace.local_settings.release_build_command;
+        if string_is_empty(build_command) {
+            return "{\"success\":false,\"error\":\"release_build_command is not set in localsettings\"}", false;
+        }
+    }
+    else if string_is_empty(build_command) {
+        return "{\"success\":false,\"error\":\"build_command is not set in localsettings\"}", false;
+    }
+
+    prefix := temp_string("Running build '", build_command, "'");
+    begin_agent_tool_log(workspace, prefix);
+
+    started, exit_code, command_output := run_command_capture(build_command, workspace.directory);
+    defer if command_output.data != null free_allocation(command_output.data);
+
+    if !started {
+        suffix := " - Failed to start";
+        full_message := format_string("Running build '%' - Failed to start", allocate, build_command);
+        finish_agent_tool_log(workspace, full_message, suffix);
+        free_allocation(full_message.data);
+        if args.release {
+            return "{\"success\":false,\"error\":\"Unable to start release_build_command\"}", false;
+        }
+        return "{\"success\":false,\"error\":\"Unable to start build_command\"}", false;
+    }
+
+    if exit_code == 0 {
+        suffix := " - Succeeded";
+        full_message := format_string("Running build '%' - Succeeded", allocate, build_command);
+        finish_agent_tool_log(workspace, full_message, suffix);
+        free_allocation(full_message.data);
+    }
+    else {
+        suffix := format_string(" - Failed (exit code %)", allocate, exit_code);
+        full_message := format_string("Running build '%' - Failed (exit code %)", allocate, build_command, exit_code);
+        finish_agent_tool_log(workspace, full_message, suffix);
+        free_allocation(suffix.data);
+        free_allocation(full_message.data);
+    }
+
+    output = {
+        success = exit_code == 0;
+        exit_code = exit_code;
+        output = command_output;
+    }
+
+    output_json := serialize_json(output);
+    return output_json, true;
+}
+
 struct LoadSkillArguments {
     ["The name of the skill to load"]
     name: string;

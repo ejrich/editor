@@ -1,4 +1,6 @@
 - Settings
+build_command=../lang/ol/bin/Debug/net10.0/ol src/first.ol
+release_build_command=../lang/ol/bin/Debug/net10.0/ol -R src/first.ol
 debug_command=./run_tree/editor src/first.ol
 source_control=Perforce
 perforce_client_suffix=-editor
