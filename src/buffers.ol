@@ -1998,7 +1998,7 @@ delete_from_cursor_block(bool back) {
                 edit_mode = EditMode.Insert;
 
                 if line.previous != null && buffer_window.line > buffer.write_start_line {
-                    update_insert_mode_change(buffer, buffer_window.line - 1);
+                    update_insert_mode_change(buffer, buffer_window.line - 1, true);
                     buffer_window.cursor = line.previous.length;
                     merge_lines(buffer, line.previous, line, line.previous.length, 0, false);
                     buffer_window.line--;
@@ -2371,7 +2371,7 @@ delete_from_cursor(bool back) {
         cursor := clamp(buffer_window.cursor, 0, line.length);
         if cursor == 0 {
             if line.previous != null && buffer_window.line > buffer.write_start_line {
-                update_insert_mode_change(buffer, buffer_window.line - 1);
+                update_insert_mode_change(buffer, buffer_window.line - 1, true);
                 buffer_window.cursor = line.previous.length;
                 merge_lines(buffer, line.previous, line, line.previous.length, 0, false);
                 buffer_window.line--;
