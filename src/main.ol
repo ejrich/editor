@@ -31,7 +31,7 @@ main() {
     args := get_command_line_arguments();
     if args.length {
         each input_file in get_command_line_arguments() {
-            open_file_buffer(input_file, false);
+            open_file_buffer(input_file, true);
         }
     }
     else {

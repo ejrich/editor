@@ -427,13 +427,14 @@ int get_or_open_file_buffer(Workspace* workspace, string path, string relative_p
             return -1;
         }
 
-        if allocate_path {
+        reloading_existing := reload && buffer_index >= 0;
+        if allocate_path && !reloading_existing {
             allocate_strings(&relative_path);
         }
 
         line := allocate_line();
         buffer: Buffer = {
-            path_allocated = allocate_path;
+            path_allocated = allocate_path && !reloading_existing;
             relative_path = relative_path;
             syntax = get_syntax_for_file(path);
             line_count = 1;
@@ -472,10 +473,11 @@ int get_or_open_file_buffer(Workspace* workspace, string path, string relative_p
             }
         }
 
-        if reload && buffer_index >= 0 {
+        if reloading_existing {
             old_buffer := workspace.buffers[buffer_index];
             buffer = {
-                path_allocated = allocate_path || old_buffer.path_allocated;
+                path_allocated = old_buffer.path_allocated;
+                relative_path = old_buffer.relative_path;
                 last_change = old_buffer.last_change;
                 next_change = old_buffer.next_change;
             }
