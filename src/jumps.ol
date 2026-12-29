@@ -86,6 +86,44 @@ clear_jumps(Jump** window_jump_pointer) {
     }
 }
 
+remove_buffer_jumps(Jump** window_jump_pointer, Buffer* buffer) {
+    if window_jump_pointer == null || buffer == null return;
+
+    current_jump := *window_jump_pointer;
+    if current_jump == null return;
+
+    jump := current_jump;
+    while jump.previous {
+        jump = jump.previous;
+    }
+
+    while jump {
+        next := jump.next;
+        if jump.buffer == buffer {
+            if jump.previous {
+                jump.previous.next = next;
+            }
+            if next {
+                next.previous = jump.previous;
+            }
+
+            if current_jump == jump {
+                if jump.previous {
+                    current_jump = jump.previous;
+                }
+                else {
+                    current_jump = next;
+                }
+            }
+
+            free_allocation(jump);
+        }
+        jump = next;
+    }
+
+    *window_jump_pointer = current_jump;
+}
+
 struct Jump {
     buffer: Buffer*;
     line: u32;

@@ -90,6 +90,7 @@ draw_buffer_window(Workspace* workspace, BufferWindow* window, float x, bool sel
 
     lock_buffer_read(buffer);
     defer unlock_buffer_read(buffer);
+    if buffer.closed return;
 
     current_debugger_line := -1;
     if workspace.debugger_data.running && !workspace.debugger_data.command_executing && workspace.debugger_data.paused_buffer == buffer {
@@ -424,11 +425,15 @@ Buffer* get_or_open_file_buffer(Workspace* workspace, string path, string relati
         return existing;
     }
 
+    if existing == null {
+        existing = find_buffer_in_range(head_before_load, null, path_hash, relative_path, true);
+    }
+
     if is_directory(path) {
         return null;
     }
 
-    reloading_existing := reload && existing != null;
+    reloading_existing := existing != null;
 
     line := allocate_line();
     loaded_buffer: Buffer = {
@@ -471,6 +476,13 @@ Buffer* get_or_open_file_buffer(Workspace* workspace, string path, string relati
 
     if reloading_existing {
         lock_buffer_write(existing);
+        if !reload && !existing.closed {
+            unlock_buffer_write(existing);
+            free_lines(loaded_buffer.lines);
+            return existing;
+        }
+
+        was_closed := existing.closed;
         old_lines := existing.lines;
         existing.lines = loaded_buffer.lines;
         existing.last_line = loaded_buffer.last_line;
@@ -480,8 +492,13 @@ Buffer* get_or_open_file_buffer(Workspace* workspace, string path, string relati
         existing.is_binary = loaded_buffer.is_binary;
         existing.syntax = loaded_buffer.syntax;
         existing.has_changes = false;
+        existing.closed = false;
         mark_buffer_changed(existing, 0);
         unlock_buffer_write(existing);
+
+        if was_closed {
+            atomic_increment(&workspace.buffers_count);
+        }
 
         free_lines(old_lines);
         return existing;
@@ -731,6 +748,106 @@ close_window(bool save) {
             signal_shutdown();
         }
     }
+}
+
+close_current_buffer() {
+    workspace := get_workspace();
+    if workspace.bottom_window_selected {
+        return;
+    }
+
+    editor_window: EditorWindow*;
+    switch workspace.current_window {
+        case SelectedWindow.Left;
+            editor_window = &workspace.left_window;
+        case SelectedWindow.Right;
+            editor_window = &workspace.right_window;
+    }
+
+    buffer_window := editor_window.buffer_window;
+    if buffer_window == null || buffer_window.buffer == null {
+        return;
+    }
+
+    if buffer_window.is_static_window {
+        editor_window.buffer_window = buffer_window.next;
+        if editor_window.buffer_window {
+            editor_window.buffer_window.previous = null;
+        }
+        else if editor_window.displayed {
+            editor_window.buffer_window = allocate_buffer_window(&workspace.scratch_buffer, null);
+        }
+        buffer_window.previous = null;
+        buffer_window.next = null;
+        return;
+    }
+
+    if buffer_window.buffer.is_scratch {
+        if buffer_window.next != null {
+            remove_buffer_from_editor_window(workspace, editor_window, buffer_window.buffer);
+        }
+        return;
+    }
+
+    close_buffer(workspace, buffer_window.buffer);
+}
+
+close_buffer(Workspace* workspace, Buffer* buffer) {
+    if workspace == null || buffer == null || buffer.is_scratch {
+        return;
+    }
+
+    lock_buffer_write(buffer);
+    if buffer.closed {
+        unlock_buffer_write(buffer);
+        return;
+    }
+
+    buffer.closed = true;
+
+    old_lines := buffer.lines;
+    buffer.lines = null;
+    buffer.last_line = null;
+    buffer.line_count = 0;
+    buffer.line_count_digits = 0;
+    buffer.syntax_valid_line = null;
+    buffer.syntax_valid_line_count = 0;
+    buffer.structure_generation++;
+
+    clear_buffer_changes(buffer);
+
+    old_escape_codes := buffer.escape_codes;
+    buffer.escape_codes = null;
+    buffer.last_escape_code = null;
+
+    old_breakpoints := buffer.breakpoints;
+    buffer.breakpoints = null;
+    unlock_buffer_write(buffer);
+
+    free_lines(old_lines);
+    free_escape_codes(old_escape_codes);
+    clear_and_free_buffer_breakpoints(workspace, buffer, old_breakpoints);
+
+    atomic_decrement(&workspace.buffers_count);
+
+    remove_buffer_from_editor_window(workspace, &workspace.left_window, buffer);
+    remove_buffer_from_editor_window(workspace, &workspace.right_window, buffer);
+
+    remove_buffer_jumps(&workspace.left_window.current_jump, buffer);
+    remove_buffer_jumps(&workspace.right_window.current_jump, buffer);
+
+    if workspace.debugger_data.paused_buffer == buffer {
+        workspace.debugger_data.paused_buffer = null;
+    }
+
+    if find_and_replace_data.buffer == buffer {
+        find_and_replace_data.buffer = null;
+        find_and_replace_data.buffer_window = null;
+    }
+
+    edit_mode = EditMode.Normal;
+    reset_key_command();
+    reset_post_movement_command();
 }
 
 // Saving buffers to a file
@@ -4493,6 +4610,7 @@ struct Buffer {
     next: Buffer*;
     path_hash: u64;
     lock: BufferLock;
+    closed: bool;
     read_only: bool;
     is_scratch: bool;
     write_start_line: u32;
@@ -4528,6 +4646,13 @@ free_buffer(Buffer* buffer, bool free_pointer = true, bool free_path = false) {
     free_lines(buffer.lines);
     clear_buffer_changes(buffer);
 
+    free_escape_codes(buffer.escape_codes);
+    buffer.escape_codes = null;
+    buffer.last_escape_code = null;
+
+    free_breakpoints(buffer.breakpoints);
+    buffer.breakpoints = null;
+
     if free_path && buffer.path_allocated {
         buffer.relative_path.length = 0;
         free_allocation(buffer.relative_path.data);
@@ -4535,6 +4660,14 @@ free_buffer(Buffer* buffer, bool free_pointer = true, bool free_path = false) {
 
     if free_pointer {
         free_allocation(buffer);
+    }
+}
+
+free_escape_codes(EscapeCode* escape_code) {
+    while escape_code {
+        next := escape_code.next;
+        free_allocation(escape_code);
+        escape_code = next;
     }
 }
 
@@ -5169,12 +5302,12 @@ string get_scratch_buffer_title() {
     return "Scratch";
 }
 
-Buffer* find_buffer_in_range(Buffer* start, Buffer* end, u64 path_hash, string relative_path) {
+Buffer* find_buffer_in_range(Buffer* start, Buffer* end, u64 path_hash, string relative_path, bool include_closed = false) {
     buffer := start;
     while buffer != null && buffer != end {
         if buffer.path_hash == path_hash {
             lock_buffer_read(buffer);
-            matches := buffer.relative_path == relative_path;
+            matches := (include_closed || !buffer.closed) && buffer.relative_path == relative_path;
             unlock_buffer_read(buffer);
             if matches {
                 return buffer;
@@ -5184,6 +5317,43 @@ Buffer* find_buffer_in_range(Buffer* start, Buffer* end, u64 path_hash, string r
     }
 
     return null;
+}
+
+remove_buffer_from_editor_window(Workspace* workspace, EditorWindow* editor_window, Buffer* buffer) {
+    removed := false;
+    previous: BufferWindow*;
+    current := editor_window.buffer_window;
+    while current {
+        next := current.next;
+        if !current.is_static_window && current.buffer == buffer {
+            if previous {
+                previous.next = next;
+            }
+            else {
+                editor_window.buffer_window = next;
+            }
+
+            if next {
+                if previous != null && !previous.is_static_window {
+                    next.previous = previous;
+                }
+                else {
+                    next.previous = null;
+                }
+            }
+
+            free_allocation(current);
+            removed = true;
+        }
+        else {
+            previous = current;
+        }
+        current = next;
+    }
+
+    if removed && editor_window.displayed && editor_window.buffer_window == null {
+        editor_window.buffer_window = allocate_buffer_window(&workspace.scratch_buffer, null);
+    }
 }
 
 Array<ListEntry> get_open_buffers() {
@@ -5201,7 +5371,15 @@ get_buffer(int thread, JobData data) {
 
     key := request.key;
     if key >= 0 && key < buffer_list_items.length {
-        set_pending_selected_entry(request.request_id, buffer_list_items[key], false);
+        buffer := buffer_list_items[key];
+        if buffer != null {
+            lock_buffer_read(buffer);
+            is_closed := buffer.closed;
+            unlock_buffer_read(buffer);
+            if !is_closed {
+                set_pending_selected_entry(request.request_id, buffer, false);
+            }
+        }
     }
 }
 
@@ -5225,7 +5403,7 @@ change_buffer_filter(string filter) {
     while buffer != null && buffer_entries.length < buffer_entries_reserved {
         lock_buffer_read(buffer);
         relative_path := buffer.relative_path;
-        matches := empty_filter || string_contains(relative_path, filter, false);
+        matches := !buffer.closed && (empty_filter || string_contains(relative_path, filter, false));
         unlock_buffer_read(buffer);
 
         if matches {

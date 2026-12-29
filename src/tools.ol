@@ -69,12 +69,17 @@ string, bool read_file_text(Workspace* workspace, ReadFileArguments args, ReadFi
     if !file_exists(path) return "{\"success\":false,\"error\":\"File doesn't exist\"}", false;
     if is_directory(path) return "{\"success\":false,\"error\":\"Path is a directory\"}", false;
 
-    buffer := open_workspace_file_buffer(workspace, path, args.file);
-    if buffer == null {
-        return "{\"success\":false,\"error\":\"Unable to load file\"}", false;
-    }
+    buffer: Buffer*;
+    while true {
+        buffer = open_workspace_file_buffer(workspace, path, args.file);
+        if buffer == null {
+            return "{\"success\":false,\"error\":\"Unable to load file\"}", false;
+        }
 
-    lock_buffer_read(buffer);
+        lock_buffer_read(buffer);
+        if !buffer.closed break;
+        unlock_buffer_read(buffer);
+    }
     if buffer.is_binary {
         unlock_buffer_read(buffer);
         return "{\"success\":false,\"error\":\"Cannot read binary file\"}", false;
@@ -129,12 +134,17 @@ string, bool read_file_lines(Workspace* workspace, ReadFileLineArguments args, R
     if !file_exists(path) return "{\"success\":false,\"error\":\"File doesn't exist\"}", false;
     if is_directory(path) return "{\"success\":false,\"error\":\"Path is a directory\"}", false;
 
-    buffer := open_workspace_file_buffer(workspace, path, args.file);
-    if buffer == null {
-        return "{\"success\":false,\"error\":\"Unable to load file\"}", false;
-    }
+    buffer: Buffer*;
+    while true {
+        buffer = open_workspace_file_buffer(workspace, path, args.file);
+        if buffer == null {
+            return "{\"success\":false,\"error\":\"Unable to load file\"}", false;
+        }
 
-    lock_buffer_read(buffer);
+        lock_buffer_read(buffer);
+        if !buffer.closed break;
+        unlock_buffer_read(buffer);
+    }
     if buffer.is_binary {
         unlock_buffer_read(buffer);
         return "{\"success\":false,\"error\":\"Cannot read binary file\"}", false;
@@ -186,12 +196,17 @@ string, bool create_file(Workspace* workspace, CreateFileArguments args, CreateF
     path := temp_string(workspace.directory, "/", args.file_path);
     if file_exists(path) return "{\"success\":false,\"error\":\"File already exists\"}", false;
 
-    buffer := open_workspace_file_buffer(workspace, path, args.file_path);
-    if buffer == null {
-        return "{\"success\":false,\"error\":\"Unable to create file\"}", false;
-    }
+    buffer: Buffer*;
+    while true {
+        buffer = open_workspace_file_buffer(workspace, path, args.file_path);
+        if buffer == null {
+            return "{\"success\":false,\"error\":\"Unable to create file\"}", false;
+        }
 
-    lock_buffer_write(buffer);
+        lock_buffer_write(buffer);
+        if !buffer.closed break;
+        unlock_buffer_write(buffer);
+    }
     reset_buffer_contents(buffer);
     add_text_to_end_of_buffer(buffer, args.text, false);
     calculate_line_digits(buffer);
@@ -267,12 +282,17 @@ string, bool write_file(Workspace* workspace, WriteFileArguments args, WriteFile
         }
     }
 
-    buffer := open_workspace_file_buffer(workspace, path, args.file);
-    if buffer == null {
-        return "{\"success\":false,\"error\":\"Unable to open file\"}", false;
-    }
+    buffer: Buffer*;
+    while true {
+        buffer = open_workspace_file_buffer(workspace, path, args.file);
+        if buffer == null {
+            return "{\"success\":false,\"error\":\"Unable to open file\"}", false;
+        }
 
-    lock_buffer_write(buffer);
+        lock_buffer_write(buffer);
+        if !buffer.closed break;
+        unlock_buffer_write(buffer);
+    }
     if buffer.is_binary {
         unlock_buffer_write(buffer);
         return "{\"success\":false,\"error\":\"Cannot write to binary file\"}", false;
@@ -411,6 +431,12 @@ string, bool rename_file(Workspace* workspace, RenameFileArguments args, RenameF
     buffer := find_workspace_buffer(workspace, args.file);
     if buffer != null {
         lock_buffer_write(buffer);
+        if buffer.closed {
+            unlock_buffer_write(buffer);
+            buffer = null;
+        }
+    }
+    if buffer != null {
         new_relative_path := args.new_path;
         allocate_strings(&new_relative_path);
         new_path_hash := hash_buffer_path(new_relative_path);
@@ -1101,8 +1127,10 @@ clear_deleted_workspace_buffer(Workspace* workspace, string relative_path) {
     buffer := find_workspace_buffer(workspace, relative_path);
     if buffer != null {
         lock_buffer_write(buffer);
-        reset_buffer_contents(buffer);
-        clamp_workspace_buffer_windows(workspace, buffer);
+        if !buffer.closed {
+            reset_buffer_contents(buffer);
+            clamp_workspace_buffer_windows(workspace, buffer);
+        }
         unlock_buffer_write(buffer);
     }
 }

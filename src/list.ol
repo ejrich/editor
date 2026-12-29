@@ -144,7 +144,11 @@ bool change_selected_entry_start_line(int change) {
     if !list.displaying return false;
 
     if selected_entry.buffer {
-        selected_entry.start_line = clamp(selected_entry.start_line + change, 0, selected_entry.buffer.line_count - 1);
+        lock_buffer_read(selected_entry.buffer);
+        if !selected_entry.buffer.closed && selected_entry.buffer.line_count > 0 {
+            selected_entry.start_line = clamp(selected_entry.start_line + change, 0, selected_entry.buffer.line_count - 1);
+        }
+        unlock_buffer_read(selected_entry.buffer);
     }
 
     return true;
@@ -298,6 +302,7 @@ draw_selected_entry() {
 
     lock_buffer_read(selected_entry.buffer);
     defer unlock_buffer_read(selected_entry.buffer);
+    if selected_entry.buffer.closed || selected_entry.buffer.line_count == 0 return;
 
     available_lines_to_render := global_font_config.max_lines_without_bottom_window;
     start_line: u32 = clamp(selected_entry.start_line, 0, selected_entry.buffer.line_count - 1);

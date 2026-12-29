@@ -746,6 +746,47 @@ bool stop_debugger() {
     return true;
 }
 
+free_breakpoints(Breakpoint* breakpoint) {
+    while breakpoint {
+        next := breakpoint.next;
+        free_allocation(breakpoint);
+        breakpoint = next;
+    }
+}
+
+clear_and_free_buffer_breakpoints(Workspace* workspace, Buffer* buffer, Breakpoint* breakpoints) {
+    if breakpoints == null return;
+
+    if workspace != null && workspace.debugger_data.running && buffer != null {
+        was_executing := workspace.debugger_data.command_executing;
+        if was_executing {
+            escape_debugger(workspace);
+        }
+
+        path_end := 0;
+        each i in buffer.relative_path.length {
+            if buffer.relative_path[i] == '/' {
+                path_end = i + 1;
+            }
+        }
+
+        file: string = { length = buffer.relative_path.length - path_end; data = buffer.relative_path.data + path_end; }
+
+        breakpoint := breakpoints;
+        while breakpoint {
+            command := format_string("br clear -f % -l %\n", temp_allocate, file, breakpoint.line);
+            send_command_to_debugger(workspace, command);
+            breakpoint = breakpoint.next;
+        }
+
+        if was_executing {
+            continue_debugger(workspace);
+        }
+    }
+
+    free_breakpoints(breakpoints);
+}
+
 toggle_breakpoint() {
     workspace := get_workspace();
     if workspace.bottom_window_selected return;
@@ -1332,16 +1373,20 @@ void* debugger_thread(void* data) {
 
     buffer := workspace.scratch_buffer.next;
     while buffer {
-        breakpoint := buffer.breakpoints;
-        while breakpoint {
-            if breakpoint.active {
-                command = format_string("b %:%\n", allocate, buffer.relative_path, breakpoint.line);
-                send_command_to_debugger(workspace, command);
-                free_allocation(command.data);
-            }
+        lock_buffer_read(buffer);
+        if !buffer.closed {
+            breakpoint := buffer.breakpoints;
+            while breakpoint {
+                if breakpoint.active {
+                    command = format_string("b %:%\n", allocate, buffer.relative_path, breakpoint.line);
+                    send_command_to_debugger(workspace, command);
+                    free_allocation(command.data);
+                }
 
-            breakpoint = breakpoint.next;
+                breakpoint = breakpoint.next;
+            }
         }
+        unlock_buffer_read(buffer);
         buffer = buffer.next;
     }
 

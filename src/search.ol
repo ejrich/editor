@@ -247,67 +247,69 @@ search_file_for_text(Workspace* workspace, Array<SearchResult>* results, string 
 
     if existing_buffer {
         lock_buffer_read(existing_buffer);
-        defer unlock_buffer_read(existing_buffer);
+        if !existing_buffer.closed {
+            line := existing_buffer.lines;
+            while results.length < max && line != null {
+                line_cursor := init_line_char_cursor(line);
+                each i in line.length {
+                    if results.length >= max break;
 
-        line := existing_buffer.lines;
-        while results.length < max && line != null {
-            line_cursor := init_line_char_cursor(line);
-            each i in line.length {
-                if results.length >= max break;
+                    char := get_char_at(&line_cursor, line, i);
+                    if char == query[0] {
+                        current_line := line;
+                        match_cursor := line_cursor;
+                        match := true;
+                        query_index := 1;
+                        line_index := i + 1;
+                        while query_index < query.length {
+                            query_char := query[query_index];
 
-                char := get_char_at(&line_cursor, line, i);
-                if char == query[0] {
-                    current_line := line;
-                    match_cursor := line_cursor;
-                    match := true;
-                    query_index := 1;
-                    line_index := i + 1;
-                    while query_index < query.length {
-                        query_char := query[query_index];
-
-                        if line_index >= current_line.length {
-                            if query_char == '\n' && current_line.next != null {
-                                current_line = current_line.next;
-                                match_cursor = init_line_char_cursor(current_line);
-                                line_index = 0;
-                                query_index++;
+                            if line_index >= current_line.length {
+                                if query_char == '\n' && current_line.next != null {
+                                    current_line = current_line.next;
+                                    match_cursor = init_line_char_cursor(current_line);
+                                    line_index = 0;
+                                    query_index++;
+                                }
+                                else {
+                                    match = false;
+                                    break;
+                                }
                             }
                             else {
-                                match = false;
-                                break;
+                                test_char := get_char_at(&match_cursor, current_line, line_index);
+                                if test_char != query_char {
+                                    match = false;
+                                    break;
+                                }
+                                else {
+                                    query_index++;
+                                    line_index++;
+                                }
                             }
-                        }
-                        else {
-                            test_char := get_char_at(&match_cursor, current_line, line_index);
-                            if test_char != query_char {
-                                match = false;
-                                break;
-                            }
-                            else {
-                                query_index++;
-                                line_index++;
-                            }
-                        }
-                    }
-
-                    if match && query_index == query.length {
-                        result: SearchResult = {
-                            file = copy_string(relative_path);
-                            line = line_number;
-                            column = i + 1;
                         }
 
-                        array_insert(results, result, allocate, reallocate);
-                        break;
+                        if match && query_index == query.length {
+                            result: SearchResult = {
+                                file = copy_string(relative_path);
+                                line = line_number;
+                                column = i + 1;
+                            }
+
+                            array_insert(results, result, allocate, reallocate);
+                            break;
+                        }
                     }
                 }
+
+                line = line.next;
+                line_number++;
             }
 
-            line = line.next;
-            line_number++;
+            unlock_buffer_read(existing_buffer);
+            return;
         }
-
-        return;
+        unlock_buffer_read(existing_buffer);
     }
 
     // Otherwise read the file and search
@@ -752,10 +754,13 @@ get_file_at_line(int thread, JobData data) {
     existing_buffer := find_workspace_buffer(workspace, file);
     if existing_buffer {
         lock_buffer_read(existing_buffer);
+        is_closed := existing_buffer.closed;
         line_count := existing_buffer.line_count;
         unlock_buffer_read(existing_buffer);
-        set_pending_selected_entry(request.request_id, existing_buffer, false, clamp(line - start_line_adjust, 0, line_count), line);
-        return;
+        if !is_closed {
+            set_pending_selected_entry(request.request_id, existing_buffer, false, clamp(line - start_line_adjust, 0, line_count), line);
+            return;
+        }
     }
 
     file_buffer := read_file_into_buffer(file);

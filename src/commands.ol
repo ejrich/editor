@@ -45,12 +45,20 @@ string, bool save_current_buffer() {
     return command_result, true;
 }
 
+[command, cb, close]
+string, bool close_buffer_command() {
+    close_current_buffer();
+    return empty_string, false;
+}
+
 [command, wa]
 string, bool save_all_buffers() {
     workspace := get_workspace();
     buffer := workspace.scratch_buffer.next;
     while buffer {
-        save_buffer(buffer);
+        if !buffer.closed {
+            save_buffer(buffer);
+        }
         buffer = buffer.next;
     }
 
@@ -122,7 +130,9 @@ string, bool reload_all_files() {
 
     buffer := workspace.scratch_buffer.next;
     while buffer {
-        open_file_buffer(buffer.relative_path, false, true);
+        if !buffer.closed {
+            open_file_buffer(buffer.relative_path, false, true);
+        }
         buffer = buffer.next;
     }
 
