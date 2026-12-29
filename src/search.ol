@@ -239,20 +239,16 @@ search_file_for_text(Workspace* workspace, Array<SearchResult>* results, string 
     if results.length >= max || query.length == 0 return;
 
     // Try to search in an open buffer
-    semaphore_wait(&workspace.buffers_mutex);
-    existing_buffer: Buffer*;
-    each buffer in workspace.buffers {
-        if buffer.relative_path == relative_path {
-            existing_buffer = &buffer;
-            break;
-        }
-    }
+    existing_buffer := find_workspace_buffer(workspace, relative_path);
 
     line_number, column := 1;
     skip_until_next_line := false;
     found_match := false;
 
     if existing_buffer {
+        lock_buffer_read(existing_buffer);
+        defer unlock_buffer_read(existing_buffer);
+
         line := existing_buffer.lines;
         while results.length < max && line != null {
             line_cursor := init_line_char_cursor(line);
@@ -311,10 +307,8 @@ search_file_for_text(Workspace* workspace, Array<SearchResult>* results, string 
             line_number++;
         }
 
-        semaphore_release(&workspace.buffers_mutex);
         return;
     }
-    semaphore_release(&workspace.buffers_mutex);
 
     // Otherwise read the file and search
     success, file_handle := open_file(path);
@@ -541,11 +535,10 @@ get_file(int thread, JobData data) {
     file := get_full_path(file_entry.name, file_entry.directory);
 
     workspace := get_workspace();
-    each buffer in workspace.buffers {
-        if buffer.relative_path == file {
-            set_pending_selected_entry(request.request_id, &buffer, false);
-            return;
-        }
+    existing_buffer := find_workspace_buffer(workspace, file);
+    if existing_buffer {
+        set_pending_selected_entry(request.request_id, existing_buffer, false);
+        return;
     }
 
     file_buffer := read_file_into_buffer(file);
@@ -684,8 +677,9 @@ cleanup_files() {
         cancel_loading_files = true;
     }
 
+    spins: u32 = 0;
     while loading_files {
-        sleep(1);
+        spin_backoff(&spins);
     }
 
     file_entries.length = 0;
@@ -755,11 +749,13 @@ get_file_at_line(int thread, JobData data) {
     start_line_adjust := global_font_config.max_lines_without_bottom_window / 2;
 
     workspace := get_workspace();
-    each buffer in workspace.buffers {
-        if buffer.relative_path == file {
-            set_pending_selected_entry(request.request_id, &buffer, false, clamp(line - start_line_adjust, 0, buffer.line_count), line);
-            return;
-        }
+    existing_buffer := find_workspace_buffer(workspace, file);
+    if existing_buffer {
+        lock_buffer_read(existing_buffer);
+        line_count := existing_buffer.line_count;
+        unlock_buffer_read(existing_buffer);
+        set_pending_selected_entry(request.request_id, existing_buffer, false, clamp(line - start_line_adjust, 0, line_count), line);
+        return;
     }
 
     file_buffer := read_file_into_buffer(file);
@@ -842,8 +838,9 @@ cleanup_search() {
 cancel_current_search() {
     if running_search {
         cancel_search = true;
+        spins: u32 = 0;
         while running_search {
-            sleep(1);
+            spin_backoff(&spins);
         }
     }
 }
@@ -932,8 +929,9 @@ search_text_in_files(int thread, JobData data) {
         search_directory(workspace, workspace.directory, null, &workspace.sub_directories);
     }
 
+    spins: u32 = 0;
     while searches_in_progress {
-        sleep(1);
+        spin_backoff(&spins);
     }
 
     if !cancel_search && search_results.length < max_search_results {

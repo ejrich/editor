@@ -10,7 +10,6 @@ draw_buffers() {
         draw_divider(bottom_window == null);
     }
 
-    semaphore_wait(&workspace.buffers_mutex);
     if workspace.left_window.displayed {
         draw_buffer_window(workspace, workspace.left_window.buffer_window, -1.0, workspace.current_window == SelectedWindow.Left && !bottom_focused, !workspace.right_window.displayed, false);
     }
@@ -26,7 +25,6 @@ draw_buffers() {
     if bottom_window {
         draw_buffer_window(workspace, bottom_window, -1.0, bottom_focused && bottom_selected, bottom_full_width, true);
     }
-    semaphore_release(&workspace.buffers_mutex);
 
     draw_debugger_views(workspace);
 
@@ -85,19 +83,17 @@ draw_buffer_window(Workspace* workspace, BufferWindow* window, float x, bool sel
 
     draw_quad(&info_quad, 1);
 
-    buffer: Buffer*;
-    current_debugger_line := -1;
-    if window.buffer_index >= 0 {
-        buffer = &workspace.buffers[window.buffer_index];
-        if workspace.debugger_data.running && !workspace.debugger_data.command_executing && workspace.debugger_data.paused_file_index == window.buffer_index {
-            current_debugger_line = workspace.debugger_data.paused_line;
-        }
-    }
-    else if window.static_buffer {
-        buffer = window.static_buffer;
-    }
-    else {
+    buffer := window.buffer;
+    if buffer == null {
         return;
+    }
+
+    lock_buffer_read(buffer);
+    defer unlock_buffer_read(buffer);
+
+    current_debugger_line := -1;
+    if workspace.debugger_data.running && !workspace.debugger_data.command_executing && workspace.debugger_data.paused_buffer == buffer {
+        current_debugger_line = workspace.debugger_data.paused_line;
     }
 
     if appearance.background_color.w != 1.0 {
@@ -396,102 +392,130 @@ draw_buffer_window(Workspace* workspace, BufferWindow* window, float x, bool sel
 // Opening buffers with files
 BufferWindow* open_file_buffer(string path, bool allocate_path, bool reload = false) {
     workspace := get_workspace();
-    semaphore_wait(&workspace.buffers_mutex);
-    defer semaphore_release(&workspace.buffers_mutex);
+    buffer := get_or_open_file_buffer(workspace, path, path, allocate_path, reload);
+    if buffer == null return null;
 
-    buffer_index := get_or_open_file_buffer(workspace, path, path, allocate_path, reload);
-    if buffer_index < 0 return null;
-
-    return open_buffer_index(workspace, buffer_index);
+    return open_buffer_window(workspace, buffer);
 }
 
 Buffer* open_workspace_file_buffer(Workspace* workspace, string path, string relative_path) {
-    buffer_index := get_or_open_file_buffer(workspace, path, relative_path, true, false, true);
-    if buffer_index < 0 return null;
-
-    return &workspace.buffers[buffer_index];
+    return get_or_open_file_buffer(workspace, path, relative_path, true, false, true);
 }
 
-int get_or_open_file_buffer(Workspace* workspace, string path, string relative_path, bool allocate_path, bool reload = false, bool force_allocation = false) {
-    buffer_index := -1;
+Buffer* find_workspace_buffer(Workspace* workspace, string relative_path) {
+    path_hash := hash_buffer_path(relative_path);
+    return find_buffer_in_range(workspace.scratch_buffer.next, null, path_hash, relative_path);
+}
 
-    each buffer, i in workspace.buffers {
-        if buffer.relative_path == relative_path {
-            buffer_index = i;
-            break;
+u64 hash_buffer_path(string path) {
+    hash: u64 = 14695981039346656037;
+    each i in path.length {
+        hash = (hash ^ cast(u64, path[i])) * 1099511628211;
+    }
+    return hash;
+}
+
+Buffer* get_or_open_file_buffer(Workspace* workspace, string path, string relative_path, bool allocate_path, bool reload = false, bool force_allocation = false) {
+    path_hash := hash_buffer_path(relative_path);
+    head_before_load := workspace.scratch_buffer.next;
+    existing := find_buffer_in_range(head_before_load, null, path_hash, relative_path);
+
+    if existing != null && !reload {
+        return existing;
+    }
+
+    if is_directory(path) {
+        return null;
+    }
+
+    reloading_existing := reload && existing != null;
+
+    line := allocate_line();
+    loaded_buffer: Buffer = {
+        syntax = get_syntax_for_file(path);
+        line_count = 1;
+        line_count_digits = 1;
+        lines = line;
+        last_line = line;
+    }
+
+    size := file_size(path);
+
+    free_file: bool;
+    allocator: Allocate;
+    if can_temp_allocate(size) && !force_allocation {
+        allocator = temp_allocate;
+    }
+    else {
+        allocator = allocate;
+        free_file = true;
+    }
+
+    found, file := read_file(path, allocator);
+    if found {
+        if is_file_binary(file) {
+            loaded_buffer = {
+                hex_view = true;
+                is_binary = true;
+            }
+            add_text_to_line(null, line, file);
+        }
+        else {
+            add_text_to_end_of_buffer(&loaded_buffer, file, false);
+        }
+
+        if free_file {
+            free_allocation(file.data);
         }
     }
 
-    if buffer_index < 0 || reload {
-        if is_directory(path) {
-            return -1;
-        }
+    if reloading_existing {
+        lock_buffer_write(existing);
+        old_lines := existing.lines;
+        existing.lines = loaded_buffer.lines;
+        existing.last_line = loaded_buffer.last_line;
+        existing.line_count = loaded_buffer.line_count;
+        existing.line_count_digits = loaded_buffer.line_count_digits;
+        existing.hex_view = loaded_buffer.hex_view;
+        existing.is_binary = loaded_buffer.is_binary;
+        existing.syntax = loaded_buffer.syntax;
+        existing.has_changes = false;
+        mark_buffer_changed(existing, 0);
+        unlock_buffer_write(existing);
 
-        reloading_existing := reload && buffer_index >= 0;
-        if allocate_path && !reloading_existing {
-            allocate_strings(&relative_path);
-        }
-
-        line := allocate_line();
-        buffer: Buffer = {
-            path_allocated = allocate_path && !reloading_existing;
-            relative_path = relative_path;
-            syntax = get_syntax_for_file(path);
-            line_count = 1;
-            line_count_digits = 1;
-            lines = line;
-            last_line = line;
-        }
-
-        size := file_size(path);
-
-        free_file: bool;
-        allocator: Allocate;
-        if can_temp_allocate(size) && !force_allocation {
-            allocator = temp_allocate;
-        }
-        else {
-            allocator = allocate;
-            free_file = true;
-        }
-
-        found, file := read_file(path, allocator);
-        if found {
-            if is_file_binary(file) {
-                buffer = {
-                    hex_view = true;
-                    is_binary = true;
-                }
-                add_text_to_line(null, line, file);
-            }
-            else {
-                add_text_to_end_of_buffer(&buffer, file, false);
-            }
-
-            if free_file {
-                free_allocation(file.data);
-            }
-        }
-
-        if reloading_existing {
-            old_buffer := workspace.buffers[buffer_index];
-            buffer = {
-                path_allocated = old_buffer.path_allocated;
-                relative_path = old_buffer.relative_path;
-                last_change = old_buffer.last_change;
-                next_change = old_buffer.next_change;
-            }
-            workspace.buffers[buffer_index] = buffer;
-
-            free_lines(old_buffer.lines);
-        }
-        else {
-            array_insert(&workspace.buffers, buffer, allocate, reallocate);
-            buffer_index = workspace.buffers.length - 1;
-        }
+        free_lines(old_lines);
+        return existing;
     }
 
-    return buffer_index;
+    if allocate_path {
+        allocate_strings(&relative_path);
+    }
+
+    new_buffer := new<Buffer>();
+    *new_buffer = loaded_buffer;
+    new_buffer.path_allocated = allocate_path;
+    new_buffer.relative_path = relative_path;
+    new_buffer.path_hash = path_hash;
+
+    checked_up_to := head_before_load;
+    while true {
+        head := workspace.scratch_buffer.next;
+        duplicate := find_buffer_in_range(head, checked_up_to, path_hash, relative_path);
+        if duplicate != null {
+            free_buffer(new_buffer, true, true);
+            return duplicate;
+        }
+
+        new_buffer.next = head;
+        if compare_exchange(&workspace.scratch_buffer.next, new_buffer, head) == head {
+            atomic_increment(&workspace.buffers_count);
+            return new_buffer;
+        }
+
+        checked_up_to = head;
+    }
+
+    return new_buffer;
 }
 
 bool is_file_binary(string file) {
@@ -504,7 +528,9 @@ bool is_file_binary(string file) {
     return false;
 }
 
-BufferWindow* open_buffer_index(Workspace* workspace, int buffer_index) {
+BufferWindow* open_buffer_window(Workspace* workspace, Buffer* buffer) {
+    if buffer == null return null;
+
     editor_window: EditorWindow*;
     switch workspace.current_window {
         case SelectedWindow.Left; {
@@ -515,13 +541,13 @@ BufferWindow* open_buffer_index(Workspace* workspace, int buffer_index) {
         }
     }
 
-    if editor_window.buffer_window != null && editor_window.buffer_window.static_buffer != null {
+    if editor_window.buffer_window != null && editor_window.buffer_window.is_static_window {
         editor_window.buffer_window = editor_window.buffer_window.next;
     }
     else {
         record_jump(editor_window.buffer_window);
     }
-    editor_window.buffer_window = open_or_create_buffer_window(buffer_index, editor_window.buffer_window);
+    editor_window.buffer_window = open_or_create_buffer_window(buffer, editor_window.buffer_window);
     workspace.bottom_window_selected = false;
 
     return editor_window.buffer_window;
@@ -575,7 +601,7 @@ switch_to_buffer(SelectedWindow window) {
         assert(original_window != null && new_window != null);
 
         if !new_window.displayed {
-            if original_window.buffer_window != null && original_window.buffer_window.static_buffer != null {
+            if original_window.buffer_window != null && original_window.buffer_window.is_static_window {
                 return;
             }
             if new_window.buffer_window == null
@@ -614,7 +640,7 @@ swap_top_buffer() {
             editor_window = &workspace.right_window;
     }
 
-    if editor_window.buffer_window != null && editor_window.buffer_window.static_buffer != null {
+    if editor_window.buffer_window != null && editor_window.buffer_window.is_static_window {
         editor_window.buffer_window = editor_window.buffer_window.next;
         return;
     }
@@ -638,17 +664,19 @@ swap_top_buffer() {
     }
 }
 
-set_current_location(s32 buffer_index, u32 line, u32 cursor) {
+set_current_location(Buffer* buffer, u32 line, u32 cursor) {
+    if buffer == null return;
+
     workspace := get_workspace();
 
     buffer_window: BufferWindow*;
     switch workspace.current_window {
         case SelectedWindow.Left; {
-            workspace.left_window.buffer_window = open_or_create_buffer_window(buffer_index, workspace.left_window.buffer_window);
+            workspace.left_window.buffer_window = open_or_create_buffer_window(buffer, workspace.left_window.buffer_window);
             buffer_window = workspace.left_window.buffer_window;
         }
         case SelectedWindow.Right; {
-            workspace.right_window.buffer_window = open_or_create_buffer_window(buffer_index, workspace.right_window.buffer_window);
+            workspace.right_window.buffer_window = open_or_create_buffer_window(buffer, workspace.right_window.buffer_window);
             buffer_window = workspace.right_window.buffer_window;
         }
     }
@@ -679,12 +707,12 @@ close_window(bool save) {
 
     buffer_window := editor_window.buffer_window;
     while buffer_window {
-        if buffer_window.static_buffer == null && save {
-            save_buffer(buffer_window.buffer_index);
+        if !buffer_window.is_static_window && save {
+            save_buffer(buffer_window.buffer);
         }
 
         next := buffer_window.next;
-        if buffer_window.static_buffer == null {
+        if !buffer_window.is_static_window {
             free_allocation(buffer_window);
         }
         else {
@@ -706,21 +734,32 @@ close_window(bool save) {
 }
 
 // Saving buffers to a file
-bool, u32, u32, string save_buffer(int buffer_index) {
-    workspace := get_workspace();
-    if buffer_index < 0 || buffer_index >= workspace.buffers.length
-        return true, 0, 0, empty_string;
-
-    buffer := &workspace.buffers[buffer_index];
-    return save_buffer(buffer);
-}
-
 bool, u32, u32, string save_buffer(Buffer* buffer) {
     workspace := get_workspace();
     return save_buffer(workspace, buffer);
 }
 
 bool, u32, u32, string save_buffer(Workspace* workspace, Buffer* buffer) {
+    if buffer == null || buffer.is_scratch {
+        return true, 0, 0, empty_string;
+    }
+
+    lock_buffer_write(buffer);
+    success, lines_written, bytes_written, path := save_buffer_unlocked(workspace, buffer);
+    unlock_buffer_write(buffer);
+
+    if success && buffer.on_save != null {
+        buffer.on_save();
+    }
+
+    return success, lines_written, bytes_written, path;
+}
+
+bool, u32, u32, string save_buffer_unlocked(Workspace* workspace, Buffer* buffer) {
+    if buffer == null || buffer.is_scratch {
+        return true, 0, 0, empty_string;
+    }
+
     lines_written, bytes_written: u32;
     buffer.has_changes = false;
 
@@ -818,10 +857,6 @@ bool, u32, u32, string save_buffer(Workspace* workspace, Buffer* buffer) {
 
     if text_buffer_length > 0 {
         write_buffer_to_file(file, &text_buffer, text_buffer_length);
-    }
-
-    if buffer.on_save != null {
-        buffer.on_save();
     }
 
     return true, lines_written, bytes_written, buffer.relative_path;
@@ -4373,8 +4408,93 @@ toggle_casing(bool upper) {
 
 
 // Data structures
+struct BufferLock {
+    state: u32;
+}
+
+WRITER_ACTIVE:       u32 = 0x80000000; #const
+WRITER_WAITING_MASK: u32 = 0x7FFF0000; #const
+WRITER_WAITING_ONE:  u32 = 0x00010000; #const
+READER_MASK:         u32 = 0x0000FFFF; #const
+
+lock_buffer_read(Buffer* buffer) {
+    if buffer == null return;
+
+    lock := &buffer.lock;
+    spins: u32 = 0;
+    while true {
+        state := lock.state;
+        if (state & (WRITER_ACTIVE | WRITER_WAITING_MASK)) == 0 {
+            if compare_exchange(&lock.state, state + 1, state) == state {
+                return;
+            }
+        }
+        else {
+            spin_backoff(&spins);
+        }
+    }
+}
+
+unlock_buffer_read(Buffer* buffer) {
+    if buffer == null return;
+    atomic_decrement(&buffer.lock.state);
+}
+
+lock_buffer_write(Buffer* buffer) {
+    if buffer == null return;
+
+    lock := &buffer.lock;
+    if compare_exchange(&lock.state, WRITER_ACTIVE, 0) == 0 {
+        return;
+    }
+
+    atomic_add(&lock.state, WRITER_WAITING_ONE);
+    spins: u32 = 0;
+    while true {
+        state := lock.state;
+        if (state & (WRITER_ACTIVE | READER_MASK)) == 0 {
+            next := (state - WRITER_WAITING_ONE) | WRITER_ACTIVE;
+            if compare_exchange(&lock.state, next, state) == state {
+                return;
+            }
+        }
+        else {
+            spin_backoff(&spins);
+        }
+    }
+}
+
+unlock_buffer_write(Buffer* buffer) {
+    if buffer == null return;
+
+    lock := &buffer.lock;
+    while true {
+        state := lock.state;
+        if compare_exchange(&lock.state, state & !WRITER_ACTIVE, state) == state {
+            return;
+        }
+    }
+}
+
+init_scratch_buffer(Buffer* buffer) {
+    line := allocate_line();
+    initial: Buffer = {
+        is_scratch = true;
+        title = get_scratch_buffer_title;
+        line_count = 1;
+        line_count_digits = 1;
+        lines = line;
+        last_line = line;
+    }
+    *buffer = initial;
+}
+
 struct Buffer {
+    next: Buffer*;
+    path_hash: u64;
+    lock: BufferLock;
     read_only: bool;
+    is_scratch: bool;
     write_start_line: u32;
     has_changes: bool;
     path_allocated: bool;
@@ -4562,11 +4682,11 @@ struct BufferWindow {
     cursor: u32;
     line: u32;
     start_line: u32;
-    buffer_index := -1;
     start_byte: u32;
+    buffer: Buffer*;
+    is_static_window: bool;
     previous: BufferWindow*;
     next: BufferWindow*;
-    static_buffer: Buffer*;
     cached_start_line_index: u32;
     cached_start_line: BufferLine*;
     cached_buffer_lines: BufferLine*;
@@ -4630,14 +4750,7 @@ BufferWindow*, Buffer* get_current_window_and_buffer() {
 
 Buffer* get_buffer_from_window(BufferWindow* buffer_window) {
     if buffer_window {
-        if buffer_window.buffer_index >= 0 {
-            workspace := get_workspace();
-            return &workspace.buffers[buffer_window.buffer_index];
-        }
-
-        if buffer_window.static_buffer {
-            return buffer_window.static_buffer;
-        }
+        return buffer_window.buffer;
     }
 
     return null;
@@ -4890,7 +5003,8 @@ adjust_start_line(BufferWindow* window) {
 adjust_start_line(BufferWindow* window, Workspace* workspace, bool skip_thinking = false) {
     if window == null return;
 
-    if window.buffer_index < 0 && window.static_buffer == null {
+    buffer := window.buffer;
+    if buffer == null {
         window.line = 0;
         window.start_line = 0;
         return;
@@ -4903,11 +5017,6 @@ adjust_start_line(BufferWindow* window, Workspace* workspace, bool skip_thinking
     }
 
     window.start_line = clamp(window.start_line, 0, window.line);
-
-    buffer := window.static_buffer;
-    if buffer == null {
-        buffer = &workspace.buffers[window.buffer_index];
-    }
 
     starting_line := buffer.lines;
     line_number := 0;
@@ -5056,13 +5165,34 @@ trim_whitespace_from_end(string* value) {
 #private
 
 // Buffer list functions
+string get_scratch_buffer_title() {
+    return "Scratch";
+}
+
+Buffer* find_buffer_in_range(Buffer* start, Buffer* end, u64 path_hash, string relative_path) {
+    buffer := start;
+    while buffer != null && buffer != end {
+        if buffer.path_hash == path_hash {
+            lock_buffer_read(buffer);
+            matches := buffer.relative_path == relative_path;
+            unlock_buffer_read(buffer);
+            if matches {
+                return buffer;
+            }
+        }
+        buffer = buffer.next;
+    }
+
+    return null;
+}
+
 Array<ListEntry> get_open_buffers() {
     return buffer_entries;
 }
 
 int get_open_buffer_count() {
     workspace := get_workspace();
-    return workspace.buffers.length;
+    return workspace.buffers_count;
 }
 
 get_buffer(int thread, JobData data) {
@@ -5070,50 +5200,58 @@ get_buffer(int thread, JobData data) {
     defer free_allocation(request);
 
     key := request.key;
-    workspace := get_workspace();
-    if key >= 0 && key < workspace.buffers.length {
-        set_pending_selected_entry(request.request_id, &workspace.buffers[key], false);
+    if key >= 0 && key < buffer_list_items.length {
+        set_pending_selected_entry(request.request_id, buffer_list_items[key], false);
     }
 }
 
 change_buffer_filter(string filter) {
     workspace := get_workspace();
-    if workspace.buffers.length > buffer_entries_reserved {
-        while buffer_entries_reserved < workspace.buffers.length {
+    buffer_count := workspace.buffers_count;
+    if buffer_count > buffer_entries_reserved {
+        while buffer_entries_reserved < buffer_count {
             buffer_entries_reserved += buffer_entries_block_size;
         }
 
         reallocate_array(&buffer_entries, buffer_entries_reserved);
+        reallocate_array(&buffer_list_items, buffer_entries_reserved);
     }
 
-    if string_is_empty(filter) {
-        buffer_entries.length = workspace.buffers.length;
-        each buffer, i in workspace.buffers {
-            buffer_entries[i] = {
-                key = i;
-                name = buffer.relative_path;
+    buffer_entries.length = 0;
+    buffer_list_items.length = 0;
+
+    empty_filter := string_is_empty(filter);
+    buffer := workspace.scratch_buffer.next;
+    while buffer != null && buffer_entries.length < buffer_entries_reserved {
+        lock_buffer_read(buffer);
+        relative_path := buffer.relative_path;
+        matches := empty_filter || string_contains(relative_path, filter, false);
+        unlock_buffer_read(buffer);
+
+        if matches {
+            entry_index := buffer_entries.length;
+            buffer_list_items[entry_index] = buffer;
+            buffer_list_items.length++;
+            buffer_entries[entry_index] = {
+                key = entry_index;
+                name = relative_path;
             }
+            buffer_entries.length++;
         }
-    }
-    else {
-        buffer_entries.length = 0;
-        each buffer, i in workspace.buffers {
-            if string_contains(buffer.relative_path, filter, false) {
-                buffer_entries[buffer_entries.length++] = {
-                    key = i;
-                    name = buffer.relative_path;
-                }
-            }
-        }
+
+        buffer = buffer.next;
     }
 }
 
 open_buffer(int key) {
+    if key < 0 || key >= buffer_list_items.length return;
+
     workspace := get_workspace();
-    open_buffer_index(workspace, key);
+    open_buffer_window(workspace, buffer_list_items[key]);
 }
 
 buffer_entries: Array<ListEntry>;
+buffer_list_items: Array<Buffer*>;
 buffer_entries_reserved := 0;
 buffer_entries_block_size := 10; #const
 
@@ -5272,13 +5410,13 @@ u8 to_hex_char(u8 value) {
 }
 
 // BufferWindow and Buffer support functions
-BufferWindow* open_or_create_buffer_window(int buffer_index, BufferWindow* stack_top) {
-    if stack_top != null && stack_top.buffer_index == buffer_index
+BufferWindow* open_or_create_buffer_window(Buffer* buffer, BufferWindow* stack_top) {
+    if stack_top != null && stack_top.buffer == buffer
         return stack_top;
 
     buffer_window := stack_top;
     while buffer_window {
-        if buffer_window.buffer_index == buffer_index {
+        if buffer_window.buffer == buffer {
             if buffer_window.next {
                 buffer_window.next.previous = buffer_window.previous;
             }
@@ -5297,12 +5435,12 @@ BufferWindow* open_or_create_buffer_window(int buffer_index, BufferWindow* stack
         buffer_window = buffer_window.next;
     }
 
-    return allocate_buffer_window(buffer_index, stack_top);
+    return allocate_buffer_window(buffer, stack_top);
 }
 
-BufferWindow* allocate_buffer_window(int buffer_index, BufferWindow* next) {
+BufferWindow* allocate_buffer_window(Buffer* buffer, BufferWindow* next) {
     buffer_window := new<BufferWindow>();
-    buffer_window.buffer_index = buffer_index;
+    buffer_window.buffer = buffer;
     buffer_window.next = next;
     if next {
         next.previous = buffer_window;
@@ -5320,7 +5458,7 @@ BufferWindow* copy_buffer_window_stack(BufferWindow* source) {
         buffer_window.cursor = source.cursor;
         buffer_window.line = source.line;
         buffer_window.start_line = source.start_line;
-        buffer_window.buffer_index = source.buffer_index;
+        buffer_window.buffer = source.buffer;
 
         source = source.next;
         if source == null
@@ -5634,13 +5772,12 @@ indent_line(BufferWindow* buffer_window, BufferLine* line, u32 indent_length) {
 
 // Movement helpers
 scroll_buffer(Workspace* workspace, BufferWindow* window, bool up, u32 line_changes = 3) {
-    if window.buffer_index < 0 {
+    buffer := window.buffer;
+    if buffer == null {
         window.line = 0;
         window.start_line = 0;
         return;
     }
-
-    buffer := &workspace.buffers[window.buffer_index];
     if buffer.hex_view {
         window.line = clamp(window.line, 0, buffer.line_count - 1);
         line := get_buffer_line(buffer, window.line);
@@ -5735,15 +5872,9 @@ u32 calculate_rendered_lines(u32 max_chars, u32 line_length, u32 cursor = 0) {
 }
 
 u32 get_max_chars_per_line(BufferWindow* window) {
-    if window == null return 0;
+    if window == null || window.buffer == null return 0;
 
-    workspace := get_workspace();
-    buffer := window.static_buffer;
-    if buffer == null {
-        buffer = &workspace.buffers[window.buffer_index];
-    }
-
-    return calculate_max_chars_per_line(window, buffer.line_count_digits);
+    return calculate_max_chars_per_line(window, window.buffer.line_count_digits);
 }
 
 u32 calculate_max_chars_per_line(BufferWindow* window, u32 digits) {

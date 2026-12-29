@@ -3,8 +3,8 @@ struct Workspace {
     index: u8;
     directory: string;
     title: string;
-    buffers: Array<Buffer>;
-    buffers_mutex: Semaphore;
+    scratch_buffer: Buffer;
+    buffers_count: u32;
     left_window: EditorWindow = { displayed = true; }
     right_window: EditorWindow;
     current_window: SelectedWindow;
@@ -25,12 +25,15 @@ init_workspaces() {
     each workspace, i in workspaces {
         workspace = initial;
         workspace.index = (i + 1) % number_of_workspaces;
-        workspace.run_data.buffer_window.static_buffer = &workspace.run_data.buffer;
-        workspace.terminal_data.buffer_window.static_buffer = &workspace.terminal_data.buffer;
-        workspace.debugger_data.buffer_window.static_buffer = &workspace.debugger_data.buffer;
-        workspace.agent_data.buffer_window.static_buffer = &workspace.agent_data.buffer;
+        workspace.run_data.buffer_window.buffer = &workspace.run_data.buffer;
+        workspace.run_data.buffer_window.is_static_window = true;
+        workspace.terminal_data.buffer_window.buffer = &workspace.terminal_data.buffer;
+        workspace.terminal_data.buffer_window.is_static_window = true;
+        workspace.debugger_data.buffer_window.buffer = &workspace.debugger_data.buffer;
+        workspace.debugger_data.buffer_window.is_static_window = true;
+        workspace.agent_data.buffer_window.buffer = &workspace.agent_data.buffer;
+        workspace.agent_data.buffer_window.is_static_window = true;
 
-        create_semaphore(&workspace.buffers_mutex, initial_value = 1);
         create_semaphore(&workspace.run_data.run_mutex, initial_value = 1);
         create_semaphore(&workspace.debugger_data.send_mutex, initial_value = 1);
         create_semaphore(&workspace.debugger_data.data_mutex, initial_value = 1);
@@ -163,16 +166,15 @@ CloseWorkspaceResult close_current_workspace(bool change_to_next_active, bool fo
     workspace.directory = empty_string;
     workspace.title = empty_string;
 
-    semaphore_wait(&workspace.buffers_mutex);
-    each buffer in workspace.buffers {
-        free_buffer(&buffer, false, true);
+    buffer := workspace.scratch_buffer.next;
+    while buffer {
+        next := buffer.next;
+        free_buffer(buffer, true, true);
+        buffer = next;
     }
-    if workspace.buffers.length {
-        workspace.buffers.length = 0;
-        free_allocation(workspace.buffers.data);
-        workspace.buffers.data = null;
-    }
-    semaphore_release(&workspace.buffers_mutex);
+    workspace.scratch_buffer.next = null;
+    workspace.buffers_count = 0;
+    free_buffer(&workspace.scratch_buffer, false, false);
 
     close_editor_window(&workspace.left_window, true);
     close_editor_window(&workspace.right_window, false);
@@ -208,6 +210,9 @@ Workspace* get_workspace() {
 reload_workspace() {
     workspace := &workspaces[current_workspace];
     close_local_settings(workspace);
+    init_scratch_buffer(&workspace.scratch_buffer);
+    workspace.buffers_count = 0;
+
     load_local_settings(workspace);
 }
 
@@ -238,6 +243,9 @@ init_workspace(Workspace* workspace) {
         }
     }
 
+    init_scratch_buffer(&workspace.scratch_buffer);
+    workspace.buffers_count = 0;
+
     load_local_settings(workspace);
     clear_terminal_buffer_window(workspace);
     reset_agent_data(workspace);
@@ -262,10 +270,12 @@ bool can_open_new_workspace(int* index) {
 
 bool can_close_workspace() {
     workspace := &workspaces[current_workspace];
-    each buffer in workspace.buffers {
+    buffer := workspace.scratch_buffer.next;
+    while buffer {
         if buffer.has_changes {
             return false;
         }
+        buffer = buffer.next;
     }
 
     return true;
@@ -288,7 +298,7 @@ close_editor_window(EditorWindow* window, bool displayed) {
     buffer_window := window.buffer_window;
     while buffer_window {
         next := buffer_window.next;
-        if buffer_window.static_buffer == null
+        if !buffer_window.is_static_window
             free_allocation(buffer_window);
         buffer_window = next;
     }

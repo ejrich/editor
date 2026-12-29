@@ -100,7 +100,8 @@ load_settings() {
         relative_path = settings_file_path;
         on_save = load_settings_file;
     }
-    settings_window.static_buffer = &settings_buffer;
+    settings_window.buffer = &settings_buffer;
+    settings_window.is_static_window = true;
 
     load_settings_file();
 }

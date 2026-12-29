@@ -45,6 +45,7 @@ queue_work(Callback callback) {
 }
 
 queue_work(Callback callback, JobData data) {
+    spins: u32 = 0;
     while true {
         position := work_queue.end;
         entry := &work_queue.entries[position & queue_mask];
@@ -61,16 +62,39 @@ queue_work(Callback callback, JobData data) {
             }
         }
         else if difference < 0 {
-            sleep(1);
+            spin_backoff(&spins);
         }
     }
 }
 
 complete_work(u32* remaining, int thread_index = 0) {
+    spins: u32 = 0;
     while *remaining > 0 {
         if execute_queued_item(&work_queue, thread_index) {
-            sleep(1);
+            spin_backoff(&spins);
         }
+        else {
+            spins = 0;
+        }
+    }
+}
+
+spin_backoff(u32* spins) #inline {
+    if *spins < 64 {
+        *spins += 1;
+        asm { pause; }
+    }
+    else if *spins < 128 {
+        *spins += 1;
+        #if os == OS.Windows {
+            Sleep(0);
+        }
+        else {
+            sched_yield();
+        }
+    }
+    else {
+        sleep(1);
     }
 }
 

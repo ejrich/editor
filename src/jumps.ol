@@ -17,7 +17,7 @@ record_jump(BufferWindow* buffer_window) {
     }
 
     new_jump := new<Jump>();
-    new_jump.buffer_index = buffer_window.buffer_index;
+    new_jump.buffer = buffer_window.buffer;
     new_jump.line = buffer_window.line;
     new_jump.cursor = buffer_window.cursor;
 
@@ -66,7 +66,7 @@ go_to_jump(bool forward, u32 jumps) {
         }
     }
 
-    set_current_location(current_jump.buffer_index, current_jump.line, current_jump.cursor);
+    set_current_location(current_jump.buffer, current_jump.line, current_jump.cursor);
     *current_jump_pointer = current_jump;
 }
 
@@ -87,7 +87,7 @@ clear_jumps(Jump** window_jump_pointer) {
 }
 
 struct Jump {
-    buffer_index: s32;
+    buffer: Buffer*;
     line: u32;
     cursor: u32;
     next: Jump*;
@@ -119,7 +119,7 @@ clear_jumps_after(Jump* jump) {
 }
 
 bool jump_is_current_location(Jump* jump, BufferWindow* buffer_window) {
-    if jump != null && jump.buffer_index == buffer_window.buffer_index &&
+    if jump != null && jump.buffer == buffer_window.buffer &&
         jump.line == buffer_window.line && jump.cursor == buffer_window.cursor
         return true;
 

@@ -8,7 +8,8 @@ load_keybinds() {
         relative_path = keybinds_file_path;
         on_save = reload_keybinds;
     }
-    keybinds_window.static_buffer = &keybinds_buffer;
+    keybinds_window.buffer = &keybinds_buffer;
+    keybinds_window.is_static_window = true;
 
     load_keybinds_file();
 }

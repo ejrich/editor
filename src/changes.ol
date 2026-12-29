@@ -387,7 +387,7 @@ apply_changes(bool forward, u32 changes) {
 
     buffer.has_changes = true;
     invalidate_syntax_cache(buffer, 0);
-    set_current_location(buffer_window.buffer_index, line, cursor);
+    set_current_location(buffer_window.buffer, line, cursor);
 }
 
 apply_change(BufferWindow* buffer_window, Buffer* buffer, ChangeValue change_from, ChangeValue change_to) {

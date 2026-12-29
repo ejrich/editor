@@ -27,6 +27,10 @@ string, bool save_current_buffer() {
         return "Unable to save read only buffer", false;
     }
 
+    if buffer.is_scratch {
+        return "Scratch buffer cannot be saved", false;
+    }
+
     success, lines, bytes, file := save_buffer(buffer);
     if !success {
         error_result := format_string("Unable to open file \"%\" to write", allocate, file);
@@ -44,8 +48,10 @@ string, bool save_current_buffer() {
 [command, wa]
 string, bool save_all_buffers() {
     workspace := get_workspace();
-    each buffer_index in workspace.buffers.length {
-        save_buffer(buffer_index);
+    buffer := workspace.scratch_buffer.next;
+    while buffer {
+        save_buffer(buffer);
+        buffer = buffer.next;
     }
 
     return empty_string, false;
@@ -100,7 +106,7 @@ string, bool close_current_workspace() {
 [command, reload]
 string, bool reload_file() {
     buffer_window, buffer := get_current_window_and_buffer();
-    if buffer {
+    if buffer != null && !buffer.is_scratch {
         open_file_buffer(buffer.relative_path, false, true);
 
         command_result := format_string("Reloaded file \"%\"", allocate, buffer.relative_path);
@@ -114,8 +120,10 @@ string, bool reload_file() {
 string, bool reload_all_files() {
     workspace := get_workspace();
 
-    each buffer in workspace.buffers {
+    buffer := workspace.scratch_buffer.next;
+    while buffer {
         open_file_buffer(buffer.relative_path, false, true);
+        buffer = buffer.next;
     }
 
     return "Reloaded all files", false;
@@ -144,7 +152,7 @@ string, bool open_settings_buffer() {
         }
     }
 
-    if editor_window.buffer_window != null && editor_window.buffer_window.static_buffer != null {
+    if editor_window.buffer_window != null && editor_window.buffer_window.is_static_window {
         editor_window.buffer_window = editor_window.buffer_window.next;
     }
 
@@ -169,7 +177,7 @@ string, bool open_keybinds_buffer() {
         }
     }
 
-    if editor_window.buffer_window != null && editor_window.buffer_window.static_buffer != null {
+    if editor_window.buffer_window != null && editor_window.buffer_window.is_static_window {
         editor_window.buffer_window = editor_window.buffer_window.next;
     }
 
@@ -234,7 +242,7 @@ string, bool open_agent_window_command() {
     }
 
     if editor_window.buffer_window != &workspace.agent_data.buffer_window {
-        if editor_window.buffer_window != null && editor_window.buffer_window.static_buffer != null {
+        if editor_window.buffer_window != null && editor_window.buffer_window.is_static_window {
             editor_window.buffer_window = editor_window.buffer_window.next;
         }
 
@@ -242,6 +250,13 @@ string, bool open_agent_window_command() {
         editor_window.buffer_window = &workspace.agent_data.buffer_window;
     }
 
+    return empty_string, false;
+}
+
+[command, scratch]
+string, bool open_scratch_buffer() {
+    workspace := get_workspace();
+    open_buffer_window(workspace, &workspace.scratch_buffer);
     return empty_string, false;
 }
 

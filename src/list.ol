@@ -296,6 +296,9 @@ draw_selected_entry() {
     apply_pending_selected_entry();
     if selected_entry.buffer == null return;
 
+    lock_buffer_read(selected_entry.buffer);
+    defer unlock_buffer_read(selected_entry.buffer);
+
     available_lines_to_render := global_font_config.max_lines_without_bottom_window;
     start_line: u32 = clamp(selected_entry.start_line, 0, selected_entry.buffer.line_count - 1);
     line := get_buffer_line(selected_entry.buffer, start_line);

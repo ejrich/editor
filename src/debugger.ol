@@ -14,7 +14,7 @@ struct DebuggerData {
     skip_next_stop: bool;
     wait_for_full_output: bool;
     parse_status: DebuggerParseStatus;
-    paused_file_index: s32;
+    paused_buffer: Buffer*;
     paused_line: u32;
     view: DebuggerView;
     views_focused: bool;
@@ -880,7 +880,7 @@ skip_to() {
     if workspace.bottom_window_selected || !workspace.debugger_data.running || workspace.debugger_data.command_executing return;
 
     buffer_window, buffer := get_current_window_and_buffer();
-    if buffer_window == null || buffer == null || buffer_window.buffer_index != workspace.debugger_data.paused_file_index return;
+    if buffer_window == null || buffer == null || buffer != workspace.debugger_data.paused_buffer return;
 
     line := clamp(buffer_window.line, 0, buffer.line_count - 1) + 1;
 
@@ -1330,7 +1330,8 @@ void* debugger_thread(void* data) {
     success, text := read_from_output_pipe(&workspace.debugger_data.process, &buf, buf.length);
     add_to_debugger_buffer(workspace, text);
 
-    each buffer in workspace.buffers {
+    buffer := workspace.scratch_buffer.next;
+    while buffer {
         breakpoint := buffer.breakpoints;
         while breakpoint {
             if breakpoint.active {
@@ -1341,6 +1342,7 @@ void* debugger_thread(void* data) {
 
             breakpoint = breakpoint.next;
         }
+        buffer = buffer.next;
     }
 
     send_command_to_debugger(workspace, "target stop-hook add\n");
@@ -1527,7 +1529,7 @@ bool parse_debugger_output(Workspace* workspace, string text) {
         case DebuggerParseStatus.Source; {
             // Lines found in module `editor
             // [0x000000000041ad44-0x000000000041ad59): /home/evan/editor/src/buffers.ol:3:5
-            workspace.debugger_data.paused_file_index = -1;
+            workspace.debugger_data.paused_buffer = null;
 
             move_to_next_line(&text);
             text_parts := split_string(text, ' ');
@@ -1593,35 +1595,23 @@ bool parse_debugger_output(Workspace* workspace, string text) {
 
                     semaphore_release(&workspace.debugger_data.data_mutex);
 
-                    paused_file_index := -1;
-                    semaphore_wait(&workspace.buffers_mutex);
-                    each buffer, i in workspace.buffers {
-                        if buffer.relative_path == file {
-                            paused_file_index = i;
-                            break;
-                        }
+                    paused_buffer := find_workspace_buffer(workspace, file);
+                    if paused_buffer == null {
+                        paused_buffer = get_or_open_file_buffer(workspace, file, file, true, false, true);
                     }
 
                     buffer_window: BufferWindow*;
-                    if paused_file_index >= 0 {
-                        buffer_window = open_buffer_index(workspace, paused_file_index);
-                    }
-                    else {
-                        buffer_index := get_or_open_file_buffer(workspace, file, file, true, false, true);
-                        if buffer_index >= 0 {
-                            buffer_window = open_buffer_index(workspace, buffer_index);
-                            paused_file_index = buffer_index;
-                        }
+                    if paused_buffer != null {
+                        buffer_window = open_buffer_window(workspace, paused_buffer);
                     }
 
                     if buffer_window != null {
                         buffer_window.line = line - 1;
                         adjust_start_line(buffer_window);
                     }
-                    semaphore_release(&workspace.buffers_mutex);
 
                     semaphore_wait(&workspace.debugger_data.data_mutex);
-                    workspace.debugger_data.paused_file_index = paused_file_index;
+                    workspace.debugger_data.paused_buffer = paused_buffer;
                     workspace.debugger_data.paused_line = line;
                 }
             }
