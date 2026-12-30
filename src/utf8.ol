@@ -158,7 +158,13 @@ u32 utf8_next_char(string text, u32 byte_offset) {
     if byte_offset >= text.length return cast(u32, text.length);
 
     _, byte_length := decode_utf8(text, byte_offset);
-    return byte_offset + byte_length;
+    next := byte_offset + byte_length;
+    while next < text.length {
+        codepoint, mark_length := decode_utf8(text, next);
+        if !is_combining_mark(codepoint) break;
+        next += mark_length;
+    }
+    return next;
 }
 
 u32 utf8_next_char(BufferLine* line, u32 byte_offset) {
@@ -166,10 +172,16 @@ u32 utf8_next_char(BufferLine* line, u32 byte_offset) {
 
     line_cursor := init_line_char_cursor(line);
     _, byte_length := decode_utf8(&line_cursor, line, byte_offset);
-    return byte_offset + byte_length;
+    next := byte_offset + byte_length;
+    while next < line.length {
+        codepoint, mark_length := decode_utf8(&line_cursor, line, next);
+        if !is_combining_mark(codepoint) break;
+        next += mark_length;
+    }
+    return next;
 }
 
-u32 utf8_prev_char(string text, u32 byte_offset) {
+u32 utf8_prev_codepoint(string text, u32 byte_offset) {
     if byte_offset == 0 return 0;
     if byte_offset > text.length byte_offset = cast(u32, text.length);
 
@@ -188,7 +200,7 @@ u32 utf8_prev_char(string text, u32 byte_offset) {
     return byte_offset - 1;
 }
 
-u32 utf8_prev_char(BufferLine* line, u32 byte_offset) {
+u32 utf8_prev_codepoint(BufferLine* line, u32 byte_offset) {
     if line == null || byte_offset == 0 return 0;
     if byte_offset > line.length byte_offset = cast(u32, line.length);
 
@@ -208,6 +220,28 @@ u32 utf8_prev_char(BufferLine* line, u32 byte_offset) {
     return byte_offset - 1;
 }
 
+u32 utf8_prev_char(string text, u32 byte_offset) {
+    target := utf8_prev_codepoint(text, byte_offset);
+    while target > 0 {
+        codepoint, _ := decode_utf8(text, target);
+        if !is_combining_mark(codepoint) break;
+        target = utf8_prev_codepoint(text, target);
+    }
+    return target;
+}
+
+u32 utf8_prev_char(BufferLine* line, u32 byte_offset) {
+    if line == null return 0;
+    target := utf8_prev_codepoint(line, byte_offset);
+    line_cursor := init_line_char_cursor(line);
+    while target > 0 {
+        codepoint, _ := decode_utf8(&line_cursor, line, target);
+        if !is_combining_mark(codepoint) break;
+        target = utf8_prev_codepoint(line, target);
+    }
+    return target;
+}
+
 u32 utf8_align_cursor(string text, u32 byte_offset) {
     if byte_offset >= text.length return cast(u32, text.length);
 
@@ -218,12 +252,18 @@ u32 utf8_align_cursor(string text, u32 byte_offset) {
         steps++;
     }
 
-    _, byte_length := decode_utf8(text, target);
-    if target + byte_length > byte_offset {
-        return target;
+    codepoint, byte_length := decode_utf8(text, target);
+    if target + byte_length <= byte_offset {
+        target = byte_offset;
     }
 
-    return byte_offset;
+    while target > 0 {
+        codepoint, byte_length = decode_utf8(text, target);
+        if !is_combining_mark(codepoint) break;
+        target = utf8_prev_codepoint(text, target);
+    }
+
+    return target;
 }
 
 u32 utf8_align_cursor(BufferLine* line, u32 byte_offset) {
@@ -237,12 +277,18 @@ u32 utf8_align_cursor(BufferLine* line, u32 byte_offset) {
     }
 
     line_cursor := init_line_char_cursor(line);
-    _, byte_length := decode_utf8(&line_cursor, line, target);
-    if target + byte_length > byte_offset {
-        return target;
+    codepoint, byte_length := decode_utf8(&line_cursor, line, target);
+    if target + byte_length <= byte_offset {
+        target = byte_offset;
     }
 
-    return byte_offset;
+    while target > 0 {
+        codepoint, byte_length = decode_utf8(&line_cursor, line, target);
+        if !is_combining_mark(codepoint) break;
+        target = utf8_prev_codepoint(line, target);
+    }
+
+    return target;
 }
 
 u32 utf8_char_count(string text) {
@@ -305,9 +351,14 @@ u32 utf8_byte_at_column(string text, u32 target_column) {
     column: u32 = 0;
     index: u64 = 0;
     while index < text.length && column < target_column {
-        _, byte_length := decode_utf8(text, index);
+        codepoint, byte_length := decode_utf8(text, index);
         index += byte_length;
-        column++;
+        if !is_combining_mark(codepoint) column++;
+    }
+    while index < text.length {
+        codepoint, byte_length := decode_utf8(text, index);
+        if !is_combining_mark(codepoint) break;
+        index += byte_length;
     }
     return cast(u32, index);
 }
@@ -319,9 +370,14 @@ u32 utf8_byte_at_column(BufferLine* line, u32 target_column) {
     index: u64 = 0;
     line_cursor := init_line_char_cursor(line);
     while index < line.length && column < target_column {
-        _, byte_length := decode_utf8(&line_cursor, line, index);
+        codepoint, byte_length := decode_utf8(&line_cursor, line, index);
         index += byte_length;
-        column++;
+        if !is_combining_mark(codepoint) column++;
+    }
+    while index < line.length {
+        codepoint, byte_length := decode_utf8(&line_cursor, line, index);
+        if !is_combining_mark(codepoint) break;
+        index += byte_length;
     }
     return cast(u32, index);
 }

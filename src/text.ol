@@ -626,6 +626,9 @@ u32, float, float render_buffer_line_with_cursor(FontTexture* font_texture, Buff
     line_char_cursor := init_line_char_cursor(line);
     byte_index: u64 = 0;
     char_index: u32 = 0;
+    base_has_cursor := false;
+    base_in_visual := false;
+    base_quad_index := -1;
 
     while byte_index < line.length {
         if max_line_chars != -1 && char_index >= max_line_chars {
@@ -649,24 +652,48 @@ u32, float, float render_buffer_line_with_cursor(FontTexture* font_texture, Buff
             glyph_x = x - font_texture.quad_advance;
         }
 
+        cursor_on_char := cursor >= 0 && cursor >= byte_index && cursor < byte_index + byte_length && render_cursor;
+        in_visual := visual_start >= 0 && byte_index >= visual_start && byte_index <= visual_end && char_index >= line_start;
+
         font_color := text_color;
-        if cursor >= 0 && cursor >= byte_index && cursor < byte_index + byte_length && render_cursor {
+        if cursor_on_char || (combining && base_has_cursor) {
             font_color = appearance.cursor_font_color;
-            draw_cursor(glyph_x, y, appearance.cursor_color);
+            if !combining || !base_has_cursor {
+                draw_cursor(glyph_x, y, appearance.cursor_color);
+                if combining && base_quad_index >= 0 {
+                    quad_data[base_quad_index].color = appearance.cursor_font_color;
+                }
+            }
+            if !combining {
+                base_has_cursor = true;
+                base_in_visual = false;
+            }
         }
-        else if visual_start >= 0 && byte_index >= visual_start && byte_index <= visual_end && char_index >= line_start {
+        else if in_visual || (combining && base_in_visual) {
             font_color = appearance.visual_font_color;
             if !combining {
                 draw_cursor(x, y, appearance.font_color);
+                base_has_cursor = false;
+                base_in_visual = true;
             }
+        }
+        else if !combining {
+            base_has_cursor = false;
+            base_in_visual = false;
         }
 
         if char_index >= line_start {
+            if !combining {
+                base_quad_index = -1;
+            }
             glyph := get_glyph(font_texture, codepoint);
             if glyph.quad_dimensions.x > 0 && glyph.quad_dimensions.y > 0 && length < allocation_length {
                 x_pos := glyph_x + glyph.quad_adjust.x;
                 y_pos := y - glyph.quad_adjust.y;
 
+                if !combining {
+                    base_quad_index = length;
+                }
                 quad_data[length++] = {
                     color = font_color;
                     position = { x = x_pos; y = y_pos; z = 0.0; }
@@ -719,6 +746,9 @@ u32, float, float render_line_with_cursor(FontTexture* font_texture, string text
 
     byte_index: u64 = 0;
     char_index: u32 = 0;
+    base_has_cursor := false;
+    base_in_visual := false;
+    base_quad_index := -1;
     while byte_index < text.length {
         if max_line_chars != -1 && char_index >= max_line_chars {
             break;
@@ -741,24 +771,48 @@ u32, float, float render_line_with_cursor(FontTexture* font_texture, string text
             glyph_x = x - font_texture.quad_advance;
         }
 
+        cursor_on_char := cursor >= 0 && cursor >= index && cursor < index + byte_length && render_cursor;
+        in_visual := visual_start >= 0 && index >= visual_start && index <= visual_end && char_index >= line_start;
+
         font_color := text_color;
-        if cursor >= 0 && cursor >= index && cursor < index + byte_length && render_cursor {
+        if cursor_on_char || (combining && base_has_cursor) {
             font_color = appearance.cursor_font_color;
-            draw_cursor(glyph_x, y, appearance.cursor_color);
+            if !combining || !base_has_cursor {
+                draw_cursor(glyph_x, y, appearance.cursor_color);
+                if combining && base_quad_index >= 0 {
+                    quad_data[base_quad_index].color = appearance.cursor_font_color;
+                }
+            }
+            if !combining {
+                base_has_cursor = true;
+                base_in_visual = false;
+            }
         }
-        else if visual_start >= 0 && index >= visual_start && index <= visual_end && char_index >= line_start {
+        else if in_visual || (combining && base_in_visual) {
             font_color = appearance.visual_font_color;
             if !combining {
                 draw_cursor(x, y, appearance.font_color);
+                base_has_cursor = false;
+                base_in_visual = true;
             }
+        }
+        else if !combining {
+            base_has_cursor = false;
+            base_in_visual = false;
         }
 
         if char_index >= line_start {
+            if !combining {
+                base_quad_index = -1;
+            }
             glyph := get_glyph(font_texture, codepoint);
             if glyph.quad_dimensions.x > 0 && glyph.quad_dimensions.y > 0 {
                 x_pos := glyph_x + glyph.quad_adjust.x;
                 y_pos := y - glyph.quad_adjust.y;
 
+                if !combining {
+                    base_quad_index = length;
+                }
                 quad_data[length++] = {
                     color = font_color;
                     position = { x = x_pos; y = y_pos; z = 0.0; }
@@ -840,6 +894,9 @@ u32, float, float render_line_with_cursor_and_state(FontTexture* font_texture, R
 
     byte_index: u64 = 0;
     char_index: u32 = 0;
+    base_has_cursor := false;
+    base_in_visual := false;
+    base_quad_index := -1;
     while byte_index < line.length {
         while state.next_escape_code != null && state.next_escape_code.line == line_number && state.next_escape_code.column <= byte_index {
             change_current_escape_code(state);
@@ -869,39 +926,59 @@ u32, float, float render_line_with_cursor_and_state(FontTexture* font_texture, R
         }
 
         // Set the color of the text
+        cursor_on_char := cursor >= 0 && cursor >= byte_index && cursor < byte_index + byte_length && render_cursor;
+        in_visual := visual_start >= 0 && byte_index >= visual_start && byte_index <= visual_end && char_index >= line_start;
+
         font_color := appearance.font_color;
         drawing_cursor := false;
-        if cursor >= 0 && cursor >= byte_index && cursor < byte_index + byte_length && render_cursor {
+        if cursor_on_char || (combining && base_has_cursor) {
             font_color = appearance.cursor_font_color;
-            draw_cursor(glyph_x, y, appearance.cursor_color);
+            if !combining || !base_has_cursor {
+                draw_cursor(glyph_x, y, appearance.cursor_color);
+                if combining && base_quad_index >= 0 {
+                    quad_data[base_quad_index].color = appearance.cursor_font_color;
+                }
+            }
             drawing_cursor = true;
+            if !combining {
+                base_has_cursor = true;
+                base_in_visual = false;
+            }
         }
-        else if visual_start >= 0 && byte_index >= visual_start && byte_index <= visual_end && char_index >= line_start {
+        else if in_visual || (combining && base_in_visual) {
             font_color = appearance.visual_font_color;
             if !combining {
                 draw_cursor(x, y, appearance.font_color);
+                base_has_cursor = false;
+                base_in_visual = true;
             }
             drawing_cursor = true;
         }
-        else if state.current_escape_code {
-            if state.current_escape_code.foreground_color.w {
-                font_color = state.current_escape_code.foreground_color;
+        else {
+            if !combining {
+                base_has_cursor = false;
+                base_in_visual = false;
             }
-            if state.current_escape_code.background_color.w > 0.0 && char_index >= line_start {
-                draw_cursor(x, y, state.current_escape_code.background_color);
+            if state.current_escape_code {
+                if state.current_escape_code.foreground_color.w {
+                    font_color = state.current_escape_code.foreground_color;
+                }
+                if state.current_escape_code.background_color.w > 0.0 && char_index >= line_start && !combining {
+                    draw_cursor(x, y, state.current_escape_code.background_color);
+                }
             }
-        }
-        else if line_color_set {
-            font_color = line_color;
-        }
-        else if state.in_single_line_comment || state.in_multi_line_comment {
-            font_color = appearance.comment_color;
-        }
-        else if state.in_string || state.in_multi_line_string {
-            font_color = appearance.string_color;
-        }
-        else if state.in_char {
-            font_color = appearance.char_color;
+            else if line_color_set {
+                font_color = line_color;
+            }
+            else if state.in_single_line_comment || state.in_multi_line_comment {
+                font_color = appearance.comment_color;
+            }
+            else if state.in_string || state.in_multi_line_string {
+                font_color = appearance.string_color;
+            }
+            else if state.in_char {
+                font_color = appearance.char_color;
+            }
         }
 
         // Handle state
@@ -1039,10 +1116,16 @@ u32, float, float render_line_with_cursor_and_state(FontTexture* font_texture, R
             }
         }
 
+        if !combining {
+            base_quad_index = -1;
+        }
         if glyph.quad_dimensions.x > 0 && glyph.quad_dimensions.y > 0 && char_index >= line_start && length < allocation_length {
             x_pos := glyph_x + glyph.quad_adjust.x;
             y_pos := y - glyph.quad_adjust.y;
 
+            if !combining {
+                base_quad_index = length;
+            }
             quad_data[length++] = {
                 color = font_color;
                 position = { x = x_pos; y = y_pos; z = 0.0; }

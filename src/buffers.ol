@@ -239,25 +239,32 @@ draw_buffer_window(Workspace* workspace, BufferWindow* window, float x, bool sel
                     (edit_mode == EditMode.BlockInsert && selected &&
                     line_number >= (block_insert_data.start_line + 1) &&
                     line_number <= (block_insert_data.end_line + 1)) {
-                    cursor = window.cursor;
-
-                    if line.length == 0 {
-                        if edit_mode == EditMode.BlockInsert && cursor > 0 {
+                    if edit_mode == EditMode.BlockInsert {
+                        block_line := get_buffer_line(buffer, block_insert_data.start_line);
+                        target_column := utf8_column_at_byte(block_line, window.cursor);
+                        if utf8_char_count(line) < target_column {
                             cursor = -1;
                         }
                         else {
-                            cursor = 0;
+                            cursor = cast(int, utf8_byte_at_column(line, target_column));
                         }
                     }
-                    else if cursor >= line.length {
-                        if edit_mode == EditMode.BlockInsert {
-                            cursor = -1;
+                    else {
+                        cursor = window.cursor;
+
+                        if line.length == 0 {
+                            cursor = 0;
                         }
-                        else if edit_mode != EditMode.Normal {
-                            cursor = line.length;
+                        else if cursor >= line.length {
+                            if edit_mode != EditMode.Normal {
+                                cursor = line.length;
+                            }
+                            else {
+                                cursor = utf8_prev_char(line, cast(u32, line.length));
+                            }
                         }
                         else {
-                            cursor = line.length - 1;
+                            cursor = utf8_align_cursor(line, cast(u32, cursor));
                         }
                     }
 
@@ -302,13 +309,14 @@ draw_buffer_window(Workspace* workspace, BufferWindow* window, float x, bool sel
                             }
                         }
                         case EditMode.VisualBlock; {
-                            if window.cursor > visual_mode_data.cursor {
-                                visual_start = visual_mode_data.cursor;
-                                visual_end = window.cursor;
+                            start_column, end_column := get_visual_block_columns(buffer, window);
+                            if utf8_char_count(line) <= start_column {
+                                visual_start = -1;
+                                visual_end = -1;
                             }
                             else {
-                                visual_start = window.cursor;
-                                visual_end = visual_mode_data.cursor;
+                                visual_start = cast(int, utf8_byte_at_column(line, start_column));
+                                visual_end = cast(int, utf8_byte_at_column(line, end_column));
                             }
                         }
                     }
@@ -1013,6 +1021,18 @@ u32, u32 get_visual_start_and_end_cursors(BufferWindow* buffer_window) {
     return start_cursor, end_cursor;
 }
 
+u32, u32 get_visual_block_columns(Buffer* buffer, BufferWindow* buffer_window) {
+    anchor_line := get_buffer_line(buffer, visual_mode_data.line);
+    cursor_line := get_buffer_line(buffer, buffer_window.line);
+    anchor_column := utf8_column_at_byte(anchor_line, visual_mode_data.cursor);
+    cursor_column := utf8_column_at_byte(cursor_line, buffer_window.cursor);
+
+    if anchor_column > cursor_column {
+        return cursor_column, anchor_column;
+    }
+    return anchor_column, cursor_column;
+}
+
 move_to_visual_mode_boundary(bool end) {
     buffer_window, buffer := get_current_window_and_buffer();
     if buffer_window == null || buffer == null {
@@ -1058,14 +1078,16 @@ move_to_visual_mode_boundary(bool end) {
         }
         case EditMode.VisualBlock; {
             start_line, end_line := get_visual_start_and_end_lines(buffer_window);
-            start_cursor, end_cursor := get_visual_start_and_end_cursors(buffer_window);
+            start_column, end_column := get_visual_block_columns(buffer, buffer_window);
             if end {
                 buffer_window.line = end_line;
-                buffer_window.cursor = end_cursor + 1;
+                line := get_buffer_line(buffer, start_line);
+                buffer_window.cursor = utf8_byte_at_column(line, end_column + 1);
             }
             else {
                 buffer_window.line = start_line;
-                buffer_window.cursor = start_cursor;
+                line := get_buffer_line(buffer, start_line);
+                buffer_window.cursor = utf8_byte_at_column(line, start_column);
             }
         }
     }
@@ -1091,9 +1113,11 @@ string get_selected_text() {
             start_cursor, end_cursor := get_visual_start_and_end_cursors(buffer_window);
             max_length := clamp(line.length, 0, line_buffer_length);
             if start_cursor < max_length {
-                end_cursor = clamp(end_cursor, start_cursor, max_length - 1);
+                start_cursor = utf8_align_cursor(line, start_cursor);
+                end_exclusive := utf8_next_char(line, clamp(end_cursor, start_cursor, max_length - 1));
+                if end_exclusive > max_length end_exclusive = max_length;
                 result = {
-                    length = end_cursor - start_cursor + 1;
+                    length = end_exclusive - start_cursor;
                     data = line.data.data + start_cursor;
                 }
             }
@@ -1173,20 +1197,35 @@ copy_selected() {
         }
         case EditMode.VisualBlock; {
             start_line, end_line := get_visual_start_and_end_lines(buffer_window);
-            start_cursor, end_cursor := get_visual_start_and_end_cursors(buffer_window);
-            copy_block(buffer, start_line, start_cursor, end_line, end_cursor);
+            start_column, end_column := get_visual_block_columns(buffer, buffer_window);
+            copy_block(buffer, start_line, start_column, end_line, end_column);
         }
     }
 }
 
-copy_block(Buffer* buffer, u32 start_line, u32 start_cursor, u32 end_line, u32 end_cursor) {
+copy_block(Buffer* buffer, u32 start_line, u32 start_column, u32 end_line, u32 end_column) {
     copy_string: string;
+    block_columns := end_column - start_column + 1;
 
     line := get_buffer_line(buffer, start_line);
     current_line := line;
     line_number := start_line;
     while line_number <= end_line {
-        copy_string.length += end_cursor - start_cursor + 1;
+        char_count := utf8_char_count(current_line);
+        if start_column >= char_count {
+            copy_string.length += block_columns;
+        }
+        else {
+            line_start_byte := utf8_byte_at_column(current_line, start_column);
+            if end_column < char_count {
+                line_end_exclusive := utf8_byte_at_column(current_line, end_column + 1);
+                copy_string.length += line_end_exclusive - line_start_byte;
+            }
+            else {
+                copy_string.length += (current_line.length - line_start_byte) + (end_column + 1 - char_count);
+            }
+        }
+
         if line_number != end_line {
             copy_string.length++;
         }
@@ -1201,19 +1240,25 @@ copy_block(Buffer* buffer, u32 start_line, u32 start_cursor, u32 end_line, u32 e
     line_number = start_line;
     i: u32;
     while line_number <= end_line {
-        if start_cursor >= current_line.length {
-            // Fill with only spaces
-            each j in start_cursor..end_cursor {
+        char_count := utf8_char_count(current_line);
+        if start_column >= char_count {
+            each j in block_columns {
                 copy_string[i++] = ' ';
             }
         }
         else {
-            line_end := clamp(end_cursor, 0, current_line.length - 1);
-            i = copy_line_into_buffer(copy_string.data, current_line, i, start_cursor, line_end);
-
-            // Fill if necessary
-            each j in end_cursor - line_end {
-                copy_string[i++] = ' ';
+            line_start_byte := utf8_byte_at_column(current_line, start_column);
+            if end_column < char_count {
+                line_end_exclusive := utf8_byte_at_column(current_line, end_column + 1);
+                if line_end_exclusive > line_start_byte {
+                    i = copy_line_into_buffer(copy_string.data, current_line, i, line_start_byte, cast(s32, line_end_exclusive - 1));
+                }
+            }
+            else {
+                i = copy_line_into_buffer(copy_string.data, current_line, i, line_start_byte, cast(s32, current_line.length - 1));
+                each j in end_column + 1 - char_count {
+                    copy_string[i++] = ' ';
+                }
             }
         }
 
@@ -1256,15 +1301,15 @@ copy_selected(BufferWindow* buffer_window, Buffer* buffer, u32 line_1, u32 curso
         if line.length {
             start_cursor, end_cursor: u32;
             if cursor_1 < cursor_2 {
-                start_cursor = clamp(cursor_1, 0, line.length - 1);
-                end_cursor = clamp(cursor_2, 0, line.length - 1);
+                start_cursor = clamp_normal_cursor(line, cursor_1);
+                end_cursor = clamp_normal_cursor(line, cursor_2);
             }
             else {
-                start_cursor = clamp(cursor_2, 0, line.length - 1);
-                end_cursor = clamp(cursor_1, 0, line.length - 1);
+                start_cursor = clamp_normal_cursor(line, cursor_2);
+                end_cursor = clamp_normal_cursor(line, cursor_1);
             }
 
-            if include_end end_cursor++;
+            if include_end end_cursor = utf8_next_char(line, end_cursor);
 
             copy_length := end_cursor - start_cursor;
             if copy_length {
@@ -1289,15 +1334,20 @@ copy_selected(BufferWindow* buffer_window, Buffer* buffer, u32 line_1, u32 curso
 
         if line_1 < line_2 {
             if start_line.length
-                start_cursor = clamp(cursor_1, 0, start_line.length - 1);
+                start_cursor = clamp_normal_cursor(start_line, cursor_1);
             if end_line.length
-                end_cursor = clamp(cursor_2, 0, end_line.length - 1);
+                end_cursor = clamp_normal_cursor(end_line, cursor_2);
         }
         else {
             if start_line.length
-                start_cursor = clamp(cursor_2, 0, start_line.length - 1);
+                start_cursor = clamp_normal_cursor(start_line, cursor_2);
             if end_line.length
-                end_cursor = clamp(cursor_1, 0, end_line.length - 1);
+                end_cursor = clamp_normal_cursor(end_line, cursor_1);
+        }
+
+        end_exclusive := end_cursor;
+        if include_end && end_line.length > 0 {
+            end_exclusive = utf8_next_char(end_line, end_cursor);
         }
 
         current_line := start_line;
@@ -1307,8 +1357,7 @@ copy_selected(BufferWindow* buffer_window, Buffer* buffer, u32 line_1, u32 curso
                 copy_string.length += current_line.length - start_cursor + 1;
             }
             else if current_line == end_line {
-                copy_string.length += end_cursor;
-                if include_end copy_string.length++;
+                copy_string.length += end_exclusive;
             }
             else {
                 copy_string.length += current_line.length + 1;
@@ -1328,11 +1377,8 @@ copy_selected(BufferWindow* buffer_window, Buffer* buffer, u32 line_1, u32 curso
                 copy_string.data[i++] = '\n';
             }
             else if current_line == end_line {
-                if include_end {
-                    i = copy_line_into_buffer(copy_string.data, current_line, i, 0, end_cursor);
-                }
-                else if end_cursor > 0 {
-                    i = copy_line_into_buffer(copy_string.data, current_line, i, 0, end_cursor - 1);
+                if end_exclusive > 0 {
+                    i = copy_line_into_buffer(copy_string.data, current_line, i, 0, cast(s32, end_exclusive - 1));
                 }
             }
             else {
@@ -1451,15 +1497,17 @@ paste_over_selected(u32 paste_count) {
             if clipboard.mode == ClipboardMode.Normal && clipboard.value_lines == 1 {
                 start_line, end_line := get_visual_start_and_end_lines(buffer_window);
                 if start_line < buffer.write_start_line return;
-                start_cursor, end_cursor := get_visual_start_and_end_cursors(buffer_window);
+                start_column, end_column := get_visual_block_columns(buffer, buffer_window);
 
                 begin_change(buffer, start_line, end_line, buffer_window.cursor, buffer_window.line);
 
                 line := get_buffer_line(buffer, start_line);
                 each _ in start_line..end_line {
-                    if start_cursor < line.length {
-                        delete_from_line(line, start_cursor, end_cursor);
-                        cursor := start_cursor;
+                    if start_column < utf8_char_count(line) {
+                        line_start := utf8_byte_at_column(line, start_column);
+                        line_end := utf8_byte_at_column(line, end_column);
+                        delete_from_line(line, line_start, line_end);
+                        cursor := line_start;
                         each i in paste_count {
                             cursor = add_text_to_line(buffer_window, line, clipboard.value, cursor);
                         }
@@ -1516,20 +1564,20 @@ paste_clipboard(BufferWindow* buffer_window, Buffer* buffer, bool before, bool o
                 clipboard_line := clipboard_lines[0];
                 start_cursor: u32;
                 if line.length {
-                    buffer_window.cursor = clamp(buffer_window.cursor, 0, line.length - 1);
+                    buffer_window.cursor = clamp_normal_cursor(line, buffer_window.cursor);
                     start_cursor = buffer_window.cursor;
-                    if !before start_cursor++;
+                    if !before start_cursor = utf8_next_char(line, start_cursor);
                 }
 
                 each i in paste_count {
                     start_cursor = add_text_to_line(buffer_window, line, clipboard_line, start_cursor);
                 }
-                buffer_window.cursor = start_cursor - 1;
+                buffer_window.cursor = utf8_prev_char(line, start_cursor);
             }
             else {
                 if line.length {
-                    buffer_window.cursor = clamp(buffer_window.cursor, 0, line.length - 1);
-                    if !before buffer_window.cursor++;
+                    buffer_window.cursor = clamp_normal_cursor(line, buffer_window.cursor);
+                    if !before buffer_window.cursor = utf8_next_char(line, buffer_window.cursor);
                     start_cursor := buffer_window.cursor;
 
                     end_line := add_new_line(buffer_window, buffer, line, false, true);
@@ -1537,7 +1585,7 @@ paste_clipboard(BufferWindow* buffer_window, Buffer* buffer, bool before, bool o
                     last_line := paste_lines(buffer_window, buffer, line, clipboard_lines, paste_count, start_cursor, true);
 
                     if last_line.length
-                        buffer_window.cursor = last_line.length - 1;
+                        buffer_window.cursor = utf8_prev_char(last_line, cast(u32, last_line.length));
                     else
                         buffer_window.cursor = 0;
 
@@ -1547,7 +1595,7 @@ paste_clipboard(BufferWindow* buffer_window, Buffer* buffer, bool before, bool o
                 else {
                     last_line := paste_lines(buffer_window, buffer, line, clipboard_lines, paste_count, wrap = true);
                     if last_line.length
-                        buffer_window.cursor = last_line.length - 1;
+                        buffer_window.cursor = utf8_prev_char(last_line, cast(u32, last_line.length));
                     else
                         buffer_window.cursor = 0;
                 }
@@ -1578,8 +1626,12 @@ paste_clipboard(BufferWindow* buffer_window, Buffer* buffer, bool before, bool o
                 recording_end_line = buffer_window.line;
             }
             else {
-                if !before buffer_window.cursor++;
+                if line.length {
+                    buffer_window.cursor = clamp_normal_cursor(line, buffer_window.cursor);
+                    if !before buffer_window.cursor = utf8_next_char(line, buffer_window.cursor);
+                }
 
+                target_column := utf8_column_at_byte(line, buffer_window.cursor);
                 recording_end_line += clipboard_lines.length - 1;
 
                 if !change_recorded {
@@ -1588,7 +1640,14 @@ paste_clipboard(BufferWindow* buffer_window, Buffer* buffer, bool before, bool o
                 }
 
                 each clipboard_line, i in clipboard_lines {
-                    cursor := buffer_window.cursor;
+                    char_count := utf8_char_count(line);
+                    cursor: u32;
+                    if target_column > char_count {
+                        cursor = cast(u32, line.length) + (target_column - char_count);
+                    }
+                    else {
+                        cursor = utf8_byte_at_column(line, target_column);
+                    }
                     each paste in paste_count {
                         cursor = add_text_to_line(buffer_window, line, clipboard_line, cursor, true);
                     }
@@ -1656,11 +1715,38 @@ start_insert_mode(bool allow_eol, s32 change = 0) {
     if line.length == 0 {
         buffer_window.cursor = 0;
     }
-    else if allow_eol {
-        buffer_window.cursor = clamp(cast(s32, buffer_window.cursor) + change, 0, line.length);
-    }
     else {
-        buffer_window.cursor = clamp(cast(s32, buffer_window.cursor) + change, 0, line.length - 1);
+        cursor: u32;
+        if buffer_window.cursor >= line.length {
+            if allow_eol {
+                cursor = cast(u32, line.length);
+            }
+            else {
+                cursor = utf8_prev_char(line, cast(u32, line.length));
+            }
+        }
+        else {
+            cursor = utf8_align_cursor(line, buffer_window.cursor);
+        }
+
+        if change > 0 {
+            each _ in cast(u32, change) {
+                if cursor >= line.length break;
+                cursor = utf8_next_char(line, cursor);
+            }
+        }
+        else if change < 0 {
+            each _ in cast(u32, -change) {
+                if cursor == 0 break;
+                cursor = utf8_prev_char(line, cursor);
+            }
+        }
+
+        if !allow_eol && cursor >= line.length {
+            cursor = utf8_prev_char(line, cast(u32, line.length));
+        }
+
+        buffer_window.cursor = cursor;
     }
 
     begin_insert_mode_change(line, buffer_window.line, buffer_window.cursor);
@@ -1893,13 +1979,14 @@ add_text_to_line(string text) {
 
 u32 add_text_to_line(BufferWindow* buffer_window, BufferLine* line, string text, u32 cursor = 0, bool fill = false, bool clear = false) {
     max_chars := get_max_chars_per_line(buffer_window);
-    original_length := line.length;
+    original_char_count := utf8_char_count(line);
 
     defer {
         if buffer_window != null {
             invalidate_syntax_cache(get_buffer_from_window(buffer_window), buffer_window.line);
-            if original_length < line.length &&
-                calculate_rendered_lines(max_chars, original_length) < calculate_rendered_lines(max_chars, line.length) {
+            new_char_count := utf8_char_count(line);
+            if original_char_count < new_char_count &&
+                calculate_rendered_lines(max_chars, original_char_count) < calculate_rendered_lines(max_chars, new_char_count) {
                 adjust_start_line(buffer_window);
             }
         }
@@ -2126,11 +2213,16 @@ add_text_to_block(string text) {
 
     line_number := block_insert_data.start_line;
     line := get_buffer_line(buffer, line_number);
+    target_column := utf8_column_at_byte(line, buffer_window.cursor);
 
     new_cursor := buffer_window.cursor;
     while line != null && line_number <= block_insert_data.end_line {
-        if buffer_window.cursor <= line.length {
-            new_cursor = add_text_to_line(buffer_window, line, text, buffer_window.cursor);
+        if target_column <= utf8_char_count(line) {
+            line_cursor := utf8_byte_at_column(line, target_column);
+            updated_cursor := add_text_to_line(buffer_window, line, text, line_cursor);
+            if line_number == block_insert_data.start_line {
+                new_cursor = updated_cursor;
+            }
         }
 
         line = line.next;
@@ -2149,11 +2241,12 @@ delete_from_cursor_block(bool back) {
 
     line_number := block_insert_data.start_line;
     line := get_buffer_line(buffer, line_number);
+    target_column := utf8_column_at_byte(line, buffer_window.cursor);
 
     new_cursor := buffer_window.cursor;
     while line != null && line_number <= block_insert_data.end_line {
         if back {
-            if buffer_window.cursor == 0 {
+            if target_column == 0 {
                 edit_mode = EditMode.Insert;
 
                 if line.previous != null && buffer_window.line > buffer.write_start_line {
@@ -2164,12 +2257,18 @@ delete_from_cursor_block(bool back) {
                 }
                 break;
             }
-            else if buffer_window.cursor <= line.length {
-                new_cursor = delete_from_line(line, buffer_window.cursor - 1, buffer_window.cursor, false);
+            else if target_column <= utf8_char_count(line) {
+                line_cursor := utf8_byte_at_column(line, target_column);
+                delete_start := utf8_prev_char(line, line_cursor);
+                updated_cursor := delete_from_line(line, delete_start, line_cursor, false);
+                if line_number == block_insert_data.start_line {
+                    new_cursor = updated_cursor;
+                }
             }
         }
         else {
-            if buffer_window.cursor == line.length {
+            char_count := utf8_char_count(line);
+            if target_column == char_count && line_number == block_insert_data.start_line {
                 edit_mode = EditMode.Insert;
 
                 if line.next {
@@ -2178,8 +2277,10 @@ delete_from_cursor_block(bool back) {
                 }
                 break;
             }
-            else if buffer_window.cursor <= line.length {
-                delete_from_line(line, buffer_window.cursor, buffer_window.cursor + 1, false);
+            else if target_column < char_count {
+                line_cursor := utf8_byte_at_column(line, target_column);
+                delete_end := utf8_next_char(line, line_cursor);
+                delete_from_line(line, line_cursor, delete_end, false);
             }
         }
 
@@ -2363,15 +2464,15 @@ delete_selected(bool copy = true, bool record = false, bool inserting = false) {
             }
 
             if line.length {
-                cursor := clamp(buffer_window.cursor, 0, line.length - 1);
+                cursor := clamp_normal_cursor(line, buffer_window.cursor);
+                char_end := utf8_next_char(line, cursor);
                 if copy {
-                    copy_char: u8;
-                    copy_line_into_buffer(&copy_char, line, 0, cursor, cursor);
-                    copy_string = { length = 1; data = &copy_char; }
-                    allocate_strings(&copy_string);
+                    char_length := char_end - cursor;
+                    copy_string = { length = char_length; data = allocate(char_length); }
+                    copy_line_into_buffer(copy_string.data, line, 0, cursor, cast(s32, char_end - 1));
                 }
 
-                buffer_window.cursor = delete_from_line(line, cursor, cursor);
+                buffer_window.cursor = delete_from_line(line, cursor, char_end, false);
             }
             else {
                 buffer_window.cursor = 0;
@@ -2391,23 +2492,31 @@ delete_selected(bool copy = true, bool record = false, bool inserting = false) {
         case EditMode.VisualBlock; {
             start_line, end_line := get_visual_start_and_end_lines(buffer_window);
             if start_line < buffer.write_start_line return;
-            start_cursor, end_cursor := get_visual_start_and_end_cursors(buffer_window);
+            start_column, end_column := get_visual_block_columns(buffer, buffer_window);
 
             if record {
                 begin_change(buffer, start_line, end_line, buffer_window.cursor, buffer_window.line);
             }
 
             if copy {
-                copy_block(buffer, start_line, start_cursor, end_line, end_cursor);
+                copy_block(buffer, start_line, start_column, end_line, end_column);
             }
 
             line := get_buffer_line(buffer, start_line);
-            each _ in start_line..end_line {
-                delete_from_line(line, start_cursor, end_cursor);
+            new_cursor: u32;
+            each line_index in start_line..end_line {
+                if start_column < utf8_char_count(line) {
+                    line_start := utf8_byte_at_column(line, start_column);
+                    line_end := utf8_byte_at_column(line, end_column);
+                    deleted_cursor := delete_from_line(line, line_start, line_end);
+                    if line_index == start_line {
+                        new_cursor = deleted_cursor;
+                    }
+                }
                 line = line.next;
             }
 
-            buffer_window.cursor = start_cursor;
+            buffer_window.cursor = new_cursor;
 
             if record {
                 record_change(buffer, start_line, end_line, buffer_window.cursor, buffer_window.line);
@@ -2537,15 +2646,19 @@ delete_from_cursor(bool back) {
             }
         }
         else {
-            delete_length := 1;
+            delete_start: u32;
             if is_whitespace_before_cursor(line, cursor) {
-                delete_length = cursor % settings.tab_size;
+                delete_length := cursor % settings.tab_size;
                 if delete_length == 0 {
                     delete_length = settings.tab_size;
                 }
+                delete_start = cursor - delete_length;
+            }
+            else {
+                delete_start = utf8_prev_char(line, cursor);
             }
 
-            buffer_window.cursor = delete_from_line(line, cursor - delete_length, cursor, false);
+            buffer_window.cursor = delete_from_line(line, delete_start, cursor, false);
             invalidate_syntax_cache(buffer, buffer_window.line);
         }
     }
@@ -2559,7 +2672,8 @@ delete_from_cursor(bool back) {
             }
         }
         else {
-            delete_from_line(line, cursor, cursor + 1, false);
+            delete_end := utf8_next_char(line, cursor);
+            delete_from_line(line, cursor, delete_end, false);
             invalidate_syntax_cache(buffer, buffer_window.line);
         }
     }
@@ -2582,30 +2696,42 @@ delete_cursor(bool back, u32 cursor_changes) {
         buffer_window.cursor = 0;
     }
     else {
-        buffer_window.cursor = clamp(buffer_window.cursor, 0, line.length - 1);
+        buffer_window.cursor = clamp_normal_cursor(line, buffer_window.cursor);
 
         start, end: u32;
         if back {
-            cursor_changes = clamp(cursor_changes, 0, buffer_window.cursor);
-            start = buffer_window.cursor - cursor_changes;
             end = buffer_window.cursor;
+            start = end;
+            each _ in cursor_changes {
+                if start == 0 break;
+                start = utf8_prev_char(line, start);
+            }
         }
         else {
             start = buffer_window.cursor;
-            end = clamp(buffer_window.cursor + cursor_changes, 0, line.length);
+            end = start;
+            each _ in cursor_changes {
+                if end >= line.length break;
+                end = utf8_next_char(line, end);
+            }
         }
 
         length := end - start;
-        copy_string = {
-            length = length;
-            data = allocate(length);
-        }
+        if length {
+            copy_string = {
+                length = length;
+                data = allocate(length);
+            }
 
-        each i in length {
-            copy_string[i] = get_char(line, start + i);
+            each i in length {
+                copy_string[i] = get_char(line, start + i);
+            }
         }
 
         buffer_window.cursor = delete_from_line(line, start, end, false);
+        if line.length > 0 && buffer_window.cursor >= line.length {
+            buffer_window.cursor = utf8_prev_char(line, cast(u32, line.length));
+        }
     }
 
     set_clipboard(copy_string);
@@ -2638,7 +2764,7 @@ u32 delete_from_line(BufferLine* line, u32 start, u32 end, bool delete_end_curso
     }
     else {
         if delete_end_cursor {
-            end++;
+            end = utf8_next_char(line, end);
         }
 
         if end < line.length {
@@ -2955,7 +3081,9 @@ change_indentation(bool indent, u32 indentations) {
     record_change(buffer, start_line, end_line, buffer_window.cursor, buffer_window.line);
 }
 
-replace_characters(u8 char) {
+replace_characters(string replacement) {
+    if replacement.length == 0 return;
+
     buffer_window, buffer := get_current_window_and_buffer();
     if buffer_window == null || buffer == null || buffer.read_only || buffer.hex_view {
         return;
@@ -2976,8 +3104,8 @@ replace_characters(u8 char) {
         case EditMode.Normal; {
             line := get_buffer_line(buffer, buffer_window.line);
             if line.length {
-                buffer_window.cursor = clamp(buffer_window.cursor, 0, line.length - 1);
-                replace_characters_in_line(line, char, buffer_window.cursor, buffer_window.cursor);
+                buffer_window.cursor = clamp_normal_cursor(line, buffer_window.cursor);
+                replace_characters_in_line(buffer_window, line, replacement, buffer_window.cursor, buffer_window.cursor);
             }
         }
         case EditMode.Visual; {
@@ -2985,9 +3113,9 @@ replace_characters(u8 char) {
                 line := get_buffer_line(buffer, buffer_window.line);
 
                 if line.length {
-                    buffer_window.cursor = clamp(buffer_window.cursor, 0, line.length - 1);
+                    buffer_window.cursor = clamp_normal_cursor(line, buffer_window.cursor);
                     start_cursor, end_cursor := get_visual_start_and_end_cursors(buffer_window);
-                    replace_characters_in_line(line, char, start_cursor, end_cursor);
+                    replace_characters_in_line(buffer_window, line, replacement, start_cursor, end_cursor);
                 }
             }
             else {
@@ -2998,27 +3126,33 @@ replace_characters(u8 char) {
                 start_cursor, end_cursor: u32;
                 if visual_mode_data.line > buffer_window.line {
                     if start_line.length
-                        start_cursor = clamp(buffer_window.cursor, 0, start_line.length - 1);
+                        start_cursor = clamp_normal_cursor(start_line, buffer_window.cursor);
                     end_cursor = visual_mode_data.cursor;
                 }
                 else {
                     start_cursor = visual_mode_data.cursor;
                     if end_line.length
-                        end_cursor = clamp(buffer_window.cursor, 0, end_line.length - 1);
+                        end_cursor = clamp_normal_cursor(end_line, buffer_window.cursor);
                 }
 
                 line_number := start_line_number;
-                replace_characters_in_line(start_line, char, start_cursor, start_line.length - 1);
+                if start_line.length {
+                    replace_characters_in_line(buffer_window, start_line, replacement, start_cursor, utf8_prev_char(start_line, cast(u32, start_line.length)));
+                }
                 start_line = start_line.next;
                 line_number++;
 
                 while line_number < end_line_number {
-                    replace_characters_in_line(start_line, char, 0, start_line.length - 1);
+                    if start_line.length {
+                        replace_characters_in_line(buffer_window, start_line, replacement, 0, utf8_prev_char(start_line, cast(u32, start_line.length)));
+                    }
                     start_line = start_line.next;
                     line_number++;
                 }
 
-                replace_characters_in_line(end_line, char, 0, end_cursor);
+                if end_line.length {
+                    replace_characters_in_line(buffer_window, end_line, replacement, 0, clamp_normal_cursor(end_line, end_cursor));
+                }
             }
         }
         case EditMode.VisualLine; {
@@ -3026,18 +3160,24 @@ replace_characters(u8 char) {
             line := get_buffer_line(buffer, start_line);
 
             while start_line <= end_line {
-                replace_characters_in_line(line, char, 0, line.length - 1);
+                if line.length {
+                    replace_characters_in_line(buffer_window, line, replacement, 0, utf8_prev_char(line, cast(u32, line.length)));
+                }
                 line = line.next;
                 start_line++;
             }
         }
         case EditMode.VisualBlock; {
             start_line, end_line := get_visual_start_and_end_lines(buffer_window);
-            start_cursor, end_cursor := get_visual_start_and_end_cursors(buffer_window);
+            start_column, end_column := get_visual_block_columns(buffer, buffer_window);
 
             line := get_buffer_line(buffer, start_line);
             while start_line <= end_line {
-                replace_characters_in_line(line, char, start_cursor, end_cursor);
+                if start_column < utf8_char_count(line) {
+                    line_start := utf8_byte_at_column(line, start_column);
+                    line_end := utf8_byte_at_column(line, end_column);
+                    replace_characters_in_line(buffer_window, line, replacement, line_start, line_end);
+                }
                 line = line.next;
                 start_line++;
             }
@@ -3047,10 +3187,27 @@ replace_characters(u8 char) {
     record_change(buffer, record_start_line, record_end_line, buffer_window.cursor, buffer_window.line);
 }
 
-replace_characters_in_line(BufferLine* line, u8 char, u32 start, u32 end) {
-    i := start;
-    while i < line.length && i <= end {
-        set_char(line, i++, char);
+replace_characters_in_line(BufferWindow* buffer_window, BufferLine* line, string replacement, u32 start, u32 end) {
+    if line.length == 0 || start >= line.length return;
+
+    start = utf8_align_cursor(line, start);
+    end = clamp_normal_cursor(line, end);
+    if start > end return;
+
+    end_exclusive := utf8_next_char(line, end);
+
+    char_count: u32 = 0;
+    cursor := start;
+    while cursor < end_exclusive {
+        cursor = utf8_next_char(line, cursor);
+        char_count++;
+    }
+
+    delete_from_line(line, start, end_exclusive, false);
+
+    insert_cursor := start;
+    each _ in char_count {
+        insert_cursor = add_text_to_line(buffer_window, line, replacement, insert_cursor);
     }
 }
 
@@ -3097,7 +3254,7 @@ scroll_to_position(ScrollTo scroll_position, BufferWindow* buffer_window, Buffer
             line := get_buffer_line(buffer, buffer_window.line);
             while line.previous {
                 line = line.previous;
-                lines_rendered := calculate_rendered_lines(max_chars, line.length);
+                lines_rendered := calculate_rendered_lines(max_chars, utf8_char_count(line));
                 if lines_rendered > lines_to_offset {
                     break;
                 }
@@ -3188,26 +3345,28 @@ move_line(bool up, bool with_wrap, u32 line_changes, bool move_to_first = false)
         max_chars := calculate_max_chars_per_line(buffer_window, buffer.line_count_digits);
         line := get_buffer_line(buffer, buffer_window.line);
 
-        current_cursor := 0;
-        if line.length > 1 {
-            current_cursor = clamp(buffer_window.cursor, 0, line.length - 1);
+        current_column: u32 = 0;
+        line_char_count := utf8_char_count(line);
+        if line_char_count > 1 {
+            current_column = utf8_column_at_byte(line, clamp_normal_cursor(line, buffer_window.cursor));
         }
 
-        column := current_cursor % max_chars;
+        column := current_column % max_chars;
 
         if up {
             while line_changes > 0 {
-                if line.length <= max_chars || current_cursor - max_chars < 0 {
+                if line_char_count <= max_chars || current_column < max_chars {
                     if line.previous == null {
                         break;
                     }
 
                     line = line.previous;
-                    current_cursor = line.length / max_chars * max_chars + column;
+                    line_char_count = utf8_char_count(line);
+                    current_column = line_char_count / max_chars * max_chars + column;
                     buffer_window.line--;
                 }
                 else {
-                    current_cursor -= max_chars;
+                    current_column -= max_chars;
                 }
 
                 line_changes--;
@@ -3215,47 +3374,100 @@ move_line(bool up, bool with_wrap, u32 line_changes, bool move_to_first = false)
         }
         else {
             while line_changes > 0 {
-                if line.length <= max_chars || current_cursor + max_chars > line.length {
+                if line_char_count <= max_chars || current_column + max_chars > line_char_count {
                     if line.next == null {
                         break;
                     }
 
                     line = line.next;
-                    current_cursor = column;
+                    line_char_count = utf8_char_count(line);
+                    current_column = column;
                     buffer_window.line++;
                 }
                 else {
-                    current_cursor += max_chars;
+                    current_column += max_chars;
                 }
 
                 line_changes--;
             }
         }
 
-        buffer_window.cursor = current_cursor;
-    }
-    else if buffer != &workspace.agent_data.buffer || workspace.agent_data.display_thinking {
-        if up buffer_window.line -= line_changes;
-        else  buffer_window.line += line_changes;
+        if line_char_count == 0 {
+            buffer_window.cursor = 0;
+        }
+        else if current_column >= line_char_count {
+            buffer_window.cursor = utf8_prev_char(line, cast(u32, line.length));
+        }
+        else {
+            buffer_window.cursor = utf8_byte_at_column(line, current_column);
+        }
     }
     else {
-        line := get_buffer_line(buffer, buffer_window.line);
-        if up {
-            while line.previous != null && line_changes > 0 {
-                line = line.previous;
-                if line.flags != BufferLineFlags.Thinking {
-                    line_changes--;
+        old_line := get_buffer_line(buffer, buffer_window.line);
+        old_column: u32 = 0;
+        if old_line != null && old_line.length > 0 {
+            clamped_cursor := buffer_window.cursor;
+            if edit_mode == EditMode.Normal {
+                clamped_cursor = clamp_normal_cursor(old_line, clamped_cursor);
+            }
+            else if clamped_cursor > old_line.length {
+                clamped_cursor = cast(u32, old_line.length);
+            }
+            old_column = utf8_column_at_byte(old_line, clamped_cursor);
+        }
+
+        if buffer != &workspace.agent_data.buffer || workspace.agent_data.display_thinking {
+            if up {
+                if line_changes > buffer_window.line {
+                    buffer_window.line = 0;
                 }
-                buffer_window.line--;
+                else {
+                    buffer_window.line -= line_changes;
+                }
+            }
+            else {
+                buffer_window.line += line_changes;
             }
         }
         else {
-            while line.next != null && line_changes > 0 {
-                line = line.next;
-                if line.flags != BufferLineFlags.Thinking {
-                    line_changes--;
+            line := old_line;
+            if up {
+                while line.previous != null && line_changes > 0 {
+                    line = line.previous;
+                    if line.flags != BufferLineFlags.Thinking {
+                        line_changes--;
+                    }
+                    buffer_window.line--;
                 }
-                buffer_window.line++;
+            }
+            else {
+                while line.next != null && line_changes > 0 {
+                    line = line.next;
+                    if line.flags != BufferLineFlags.Thinking {
+                        line_changes--;
+                    }
+                    buffer_window.line++;
+                }
+            }
+        }
+
+        buffer_window.line = clamp(buffer_window.line, 0, buffer.line_count - 1);
+        new_line := get_buffer_line(buffer, buffer_window.line);
+        if new_line != null && !move_to_first {
+            new_char_count := utf8_char_count(new_line);
+            if new_char_count == 0 {
+                buffer_window.cursor = 0;
+            }
+            else if old_column >= new_char_count {
+                if edit_mode != EditMode.Normal {
+                    buffer_window.cursor = cast(u32, new_line.length);
+                }
+                else {
+                    buffer_window.cursor = utf8_prev_char(new_line, cast(u32, new_line.length));
+                }
+            }
+            else {
+                buffer_window.cursor = utf8_byte_at_column(new_line, old_column);
             }
         }
     }
@@ -3299,35 +3511,41 @@ move_cursor(bool left, u32 cursor_changes) {
         return;
     }
 
+    max_cursor: u32;
+    if edit_mode != EditMode.Normal {
+        max_cursor = cast(u32, line.length);
+    }
+    else {
+        max_cursor = utf8_prev_char(line, cast(u32, line.length));
+    }
+
+    cursor := buffer_window.cursor;
+    if cursor > max_cursor {
+        cursor = max_cursor;
+    }
+    else if cursor < line.length {
+        cursor = utf8_align_cursor(line, cursor);
+    }
+
     if left {
-        if cursor_changes > buffer_window.cursor {
-            buffer_window.cursor = 0;
-        }
-        else if buffer_window.cursor >= line.length {
-            if edit_mode != EditMode.Normal {
-                buffer_window.cursor = line.length - cursor_changes;
-            }
-            else {
-                buffer_window.cursor = line.length - cursor_changes - 1;
-            }
-        }
-        else {
-            buffer_window.cursor -= cursor_changes;
+        each _ in cursor_changes {
+            if cursor == 0 break;
+            cursor = utf8_prev_char(line, cursor);
         }
     }
     else {
-        if buffer_window.cursor + cursor_changes >= line.length {
-            if edit_mode != EditMode.Normal {
-                buffer_window.cursor = line.length;
+        each _ in cursor_changes {
+            if cursor >= max_cursor break;
+            next_cursor := utf8_next_char(line, cursor);
+            if next_cursor > max_cursor {
+                cursor = max_cursor;
+                break;
             }
-            else {
-                buffer_window.cursor = line.length - 1;
-            }
-        }
-        else {
-            buffer_window.cursor += cursor_changes;
+            cursor = next_cursor;
         }
     }
+
+    buffer_window.cursor = cursor;
 }
 
 move_to_start_of_word(bool forward, bool full_word) {
@@ -3346,28 +3564,31 @@ move_to_start_of_word(bool forward, bool full_word) {
         return;
     }
 
-    char: u8;
-    is_whitespace := false;
+    codepoint, byte_length: u32;
+    is_ws := false;
     cursor: u32;
     if line.length == 0 {
-        is_whitespace = true;
+        is_ws = true;
     }
     else {
-        cursor = clamp(buffer_window.cursor, 0, line.length - 1);
-        char = get_char(line, cursor);
-        is_whitespace = is_whitespace(char);
+        cursor = clamp_normal_cursor(line, buffer_window.cursor);
+        line_char_cursor := init_line_char_cursor(line);
+        codepoint, byte_length = decode_utf8(&line_char_cursor, line, cursor);
+        is_ws = is_whitespace(codepoint);
     }
 
     if forward {
-        if is_whitespace {
-            move_to_next_non_whitespace(buffer_window, line, cursor + 1);
+        if is_ws {
+            move_to_next_non_whitespace(buffer_window, line, utf8_next_char(line, cursor));
         }
         else {
-            is_text := is_text_character(char);
+            is_text := is_text_character(codepoint);
             next_word_found, whitespace_found := false;
-            while ++cursor < line.length {
-                char = get_char(line, cursor);
-                if is_whitespace(char) {
+            line_char_cursor := init_line_char_cursor(line);
+            cursor = utf8_next_char(line, cursor);
+            while cursor < line.length {
+                codepoint, byte_length = decode_utf8(&line_char_cursor, line, cursor);
+                if is_whitespace(codepoint) {
                     whitespace_found = true;
                 }
                 else if whitespace_found {
@@ -3375,11 +3596,13 @@ move_to_start_of_word(bool forward, bool full_word) {
                     next_word_found = true;
                     break;
                 }
-                else if !full_word && (is_text != is_text_character(char)) {
+                else if !full_word && (is_text != is_text_character(codepoint)) {
                     buffer_window.cursor = cursor;
                     next_word_found = true;
                     break;
                 }
+
+                cursor = utf8_next_char(line, cursor);
             }
 
             if !next_word_found && line.next != null {
@@ -3392,37 +3615,40 @@ move_to_start_of_word(bool forward, bool full_word) {
     }
     else {
         is_first := false;
-        if !is_whitespace && cursor > 0 {
-            is_text := is_text_character(char);
-            previous_char := get_char(line, cursor - 1);
-            if is_whitespace(previous_char) {
+        if !is_ws && cursor > 0 {
+            is_text := is_text_character(codepoint);
+            prev_offset := utf8_prev_char(line, cursor);
+            line_char_cursor := init_line_char_cursor(line);
+            previous_codepoint, prev_byte_length := decode_utf8(&line_char_cursor, line, prev_offset);
+            if is_whitespace(previous_codepoint) {
                 is_first = true;
             }
             else {
-                is_first = !full_word && (is_text != is_text_character(previous_char));
+                is_first = !full_word && (is_text != is_text_character(previous_codepoint));
             }
         }
 
         // Go to the last non-whitespace character
-        if is_whitespace || is_first || cursor == 0 {
+        if is_ws || is_first || cursor == 0 {
             if cursor > 0 {
-                cursor--;
+                cursor = utf8_prev_char(line, cursor);
             }
             else if line.previous {
                 buffer_window.line--;
                 line = line.previous;
                 cursor = 0;
                 if line.length > 0 {
-                    cursor = line.length - 1;
+                    cursor = utf8_prev_char(line, cast(u32, line.length));
                 }
             }
 
             while true {
                 char_found := false;
                 if line.length > 0 {
+                    line_char_cursor := init_line_char_cursor(line);
                     while true {
-                        char = get_char(line, cursor);
-                        if !is_whitespace(char) {
+                        codepoint, byte_length = decode_utf8(&line_char_cursor, line, cursor);
+                        if !is_whitespace(codepoint) {
                             char_found = true;
                             break;
                         }
@@ -3430,7 +3656,7 @@ move_to_start_of_word(bool forward, bool full_word) {
                         if cursor == 0
                             break;
 
-                        cursor--;
+                        cursor = utf8_prev_char(line, cursor);
                     }
                 }
 
@@ -3441,24 +3667,28 @@ move_to_start_of_word(bool forward, bool full_word) {
                 line = line.previous;
                 cursor = 0;
                 if line.length > 0 {
-                    cursor = line.length - 1;
+                    cursor = utf8_prev_char(line, cast(u32, line.length));
                 }
             }
         }
 
         // Move to the beginning of the word
-        is_text := is_text_character(char);
-        while true {
-            if cursor == 0 {
-                break;
-            }
+        if line.length > 0 {
+            line_char_cursor := init_line_char_cursor(line);
+            is_text := is_text_character(codepoint);
+            while true {
+                if cursor == 0 {
+                    break;
+                }
 
-            previous_char := get_char(line, cursor - 1);
-            if is_whitespace(previous_char) || !full_word && (is_text != is_text_character(previous_char)) {
-                break;
-            }
+                prev_offset := utf8_prev_char(line, cursor);
+                previous_codepoint, prev_byte_length := decode_utf8(&line_char_cursor, line, prev_offset);
+                if is_whitespace(previous_codepoint) || !full_word && (is_text != is_text_character(previous_codepoint)) {
+                    break;
+                }
 
-            cursor--;
+                cursor = prev_offset;
+            }
         }
 
         buffer_window.cursor = cursor;
@@ -3483,49 +3713,58 @@ move_to_end_of_word(bool full_word) {
         return;
     }
 
-    char: u8;
-    is_whitespace, is_last := false;
+    codepoint, byte_length: u32;
+    is_ws, is_last := false;
     cursor: u32;
+    last_char_offset: u32;
     if line.length == 0 {
-        is_whitespace = true;
+        is_ws = true;
     }
     else {
-        cursor = clamp(buffer_window.cursor, 0, line.length - 1);
-        char = get_char(line, cursor);
-        is_whitespace = is_whitespace(char);
+        last_char_offset = utf8_prev_char(line, cast(u32, line.length));
+        cursor = clamp_normal_cursor(line, buffer_window.cursor);
+        line_char_cursor := init_line_char_cursor(line);
+        codepoint, byte_length = decode_utf8(&line_char_cursor, line, cursor);
+        is_ws = is_whitespace(codepoint);
     }
 
-    if !is_whitespace && cursor < line.length - 1 {
-        is_text := is_text_character(char);
-        next_char := get_char(line, cursor + 1);
-        if is_whitespace(next_char) {
+    if !is_ws && cursor < last_char_offset {
+        is_text := is_text_character(codepoint);
+        next_offset := utf8_next_char(line, cursor);
+        line_char_cursor := init_line_char_cursor(line);
+        next_codepoint, next_byte_length := decode_utf8(&line_char_cursor, line, next_offset);
+        if is_whitespace(next_codepoint) {
             is_last = true;
         }
         else {
-            is_last = !full_word && (is_text != is_text_character(next_char));
+            is_last = !full_word && (is_text != is_text_character(next_codepoint));
         }
     }
 
     // Go to the next non-whitespace character
-    if is_whitespace || is_last || cursor == line.length - 1 {
-        line = move_to_next_non_whitespace(buffer_window, line, cursor + 1);
+    if is_ws || is_last || cursor == last_char_offset {
+        line = move_to_next_non_whitespace(buffer_window, line, utf8_next_char(line, cursor));
     }
 
     // Move to the end of the word
     cursor = buffer_window.cursor;
-    char = get_char(line, cursor);
-    is_text := is_text_character(char);
-    while cursor < line.length {
-        if cursor + 1 == line.length {
-            break;
-        }
+    if line.length > 0 && cursor < line.length {
+        line_char_cursor := init_line_char_cursor(line);
+        codepoint, byte_length = decode_utf8(&line_char_cursor, line, cursor);
+        is_text := is_text_character(codepoint);
+        while cursor < line.length {
+            next_offset := utf8_next_char(line, cursor);
+            if next_offset >= line.length {
+                break;
+            }
 
-        next_char := get_char(line, cursor + 1);
-        if is_whitespace(next_char) || !full_word && (is_text != is_text_character(next_char)) {
-            break;
-        }
+            next_codepoint, next_byte_length := decode_utf8(&line_char_cursor, line, next_offset);
+            if is_whitespace(next_codepoint) || !full_word && (is_text != is_text_character(next_codepoint)) {
+                break;
+            }
 
-        cursor++;
+            cursor = next_offset;
+        }
     }
 
     buffer_window.cursor = cursor;
@@ -3544,39 +3783,40 @@ move_to_line_boundary(bool end, bool soft_boundary, bool with_wrap) {
         return;
     }
 
-    if line.length <= 1 {
+    char_count := utf8_char_count(line);
+    if char_count <= 1 {
         buffer_window.cursor = 0;
         return;
     }
 
     if with_wrap {
         max_chars := calculate_max_chars_per_line(buffer_window, buffer.line_count_digits);
-        current_cursor := clamp(buffer_window.cursor, 0, line.length - 1);
+        current_column := utf8_column_at_byte(line, clamp_normal_cursor(line, buffer_window.cursor));
 
-        if line.length > max_chars {
-            cursor := 0;
+        if char_count > max_chars {
+            column: u32 = 0;
             if end {
-                while cursor <= current_cursor {
-                    cursor += max_chars;
+                while column <= current_column {
+                    column += max_chars;
                 }
-                cursor--;
-                cursor = clamp(cursor, 0, line.length - 1);
+                column--;
+                column = clamp(column, 0, char_count - 1);
             }
             else {
-                while cursor + max_chars < current_cursor {
-                    cursor += max_chars;
+                while column + max_chars < current_column {
+                    column += max_chars;
                 }
             }
-            buffer_window.cursor = cursor;
+            buffer_window.cursor = utf8_byte_at_column(line, column);
             return;
         }
     }
 
     if end {
-        buffer_window.cursor = line.length - 1;
+        buffer_window.cursor = utf8_prev_char(line, cast(u32, line.length));
     }
     else {
-        cursor := 0;
+        cursor: u32 = 0;
         if soft_boundary {
             while cursor < line.length {
                 char := get_char(line, cursor);
@@ -3889,7 +4129,7 @@ move_to_syntax_match() {
 }
 
 find_character_in_line(bool forward, bool before, string char) {
-    if char.length != 1 return;
+    if char.length == 0 return;
 
     buffer_window, buffer := get_current_window_and_buffer();
     if buffer_window == null || buffer == null || buffer.hex_view {
@@ -3901,27 +4141,32 @@ find_character_in_line(bool forward, bool before, string char) {
         return;
     }
 
-    cursor := clamp(buffer_window.cursor, 0, line.length - 1);
+    target_codepoint, target_byte_length := decode_utf8(char, 0);
+    cursor := clamp_normal_cursor(line, buffer_window.cursor);
+    line_char_cursor := init_line_char_cursor(line);
     char_found := false;
+
     if forward {
-        cursor++;
+        cursor = utf8_next_char(line, cursor);
         while cursor < line.length {
-            if get_char(line, cursor) == char[0] {
+            codepoint, byte_length := decode_utf8(&line_char_cursor, line, cursor);
+            if codepoint == target_codepoint {
                 char_found = true;
                 break;
             }
 
-            cursor++;
+            cursor = utf8_next_char(line, cursor);
         }
 
-        if before {
-            cursor--;
+        if char_found && before {
+            cursor = utf8_prev_char(line, cursor);
         }
     }
     else if cursor > 0 {
-        cursor--;
+        cursor = utf8_prev_char(line, cursor);
         while true {
-            if get_char(line, cursor) == char[0] {
+            codepoint, byte_length := decode_utf8(&line_char_cursor, line, cursor);
+            if codepoint == target_codepoint {
                 char_found = true;
                 break;
             }
@@ -3929,11 +4174,11 @@ find_character_in_line(bool forward, bool before, string char) {
             if cursor == 0
                 break;
 
-            cursor--;
+            cursor = utf8_prev_char(line, cursor);
         }
 
-        if before {
-            cursor++;
+        if char_found && before {
+            cursor = utf8_next_char(line, cursor);
         }
     }
 
@@ -4452,7 +4697,7 @@ toggle_casing(bool upper) {
         return;
     }
 
-    start_line, end_line, start_cursor, end_cursor: u32;
+    start_line, end_line, start_cursor, end_cursor, block_start_column, block_end_column: u32;
     block := false;
     switch edit_mode {
         case EditMode.Normal; {
@@ -4494,7 +4739,7 @@ toggle_casing(bool upper) {
         }
         case EditMode.VisualBlock; {
             start_line, end_line = get_visual_start_and_end_lines(buffer_window);
-            start_cursor, end_cursor = get_visual_start_and_end_cursors(buffer_window);
+            block_start_column, block_end_column = get_visual_block_columns(buffer, buffer_window);
             block = true;
         }
     }
@@ -4505,26 +4750,39 @@ toggle_casing(bool upper) {
     cursor := start_cursor;
     line := get_buffer_line(buffer, line_number);
     while line != null && line_number <= end_line {
-        while cursor < line.length && ((!block && line_number != end_line) || cursor <= end_cursor) {
+        line_end_cursor := end_cursor;
+        if block {
+            if block_start_column >= utf8_char_count(line) {
+                line = line.next;
+                line_number++;
+                continue;
+            }
+            cursor = utf8_byte_at_column(line, block_start_column);
+            line_end_cursor = utf8_byte_at_column(line, block_end_column);
+        }
+        else if cursor < line.length {
+            cursor = utf8_align_cursor(line, cursor);
+        }
+
+        while cursor < line.length && ((!block && line_number != end_line) || cursor <= line_end_cursor) {
             char := get_char(line, cursor);
-            if upper {
-                if char >= 'a' && char <= 'z' {
-                    set_char(line, cursor, char - 0x20);
+            if char < 128 {
+                if upper {
+                    if char >= 'a' && char <= 'z' {
+                        set_char(line, cursor, char - 0x20);
+                    }
+                }
+                else if char >= 'A' && char <= 'Z' {
+                    set_char(line, cursor, char + 0x20);
                 }
             }
-            else if char >= 'A' && char <= 'Z' {
-                set_char(line, cursor, char + 0x20);
-            }
 
-            cursor++;
+            cursor = utf8_next_char(line, cursor);
         }
 
         line = line.next;
         line_number++;
         cursor = 0;
-        if block {
-            cursor = start_cursor;
-        }
     }
 }
 
@@ -4779,36 +5037,40 @@ search_for_value_in_buffer() {
         return;
     }
 
-    cursor := clamp(buffer_window.cursor, 0, line.length - 1);
-    cursor_char := get_char(line, cursor);
-    if cursor_char == ' ' {
+    cursor := clamp_normal_cursor(line, buffer_window.cursor);
+    line_char_cursor := init_line_char_cursor(line);
+    cursor_codepoint, cursor_byte_length := decode_utf8(&line_char_cursor, line, cursor);
+    if cursor_codepoint == ' ' {
         return;
     }
 
     start_index := cursor;
     while start_index > 0 {
-        if !is_text_character(get_char(line, start_index - 1)) {
+        prev_index := utf8_prev_char(line, start_index);
+        prev_codepoint, prev_byte_length := decode_utf8(&line_char_cursor, line, prev_index);
+        if !is_text_character(prev_codepoint) {
             break;
         }
 
-        start_index--;
+        start_index = prev_index;
     }
 
-    end_index := cursor;
-    while end_index < line.length - 1 {
-        if !is_text_character(get_char(line, end_index + 1)) {
+    end_index := utf8_next_char(line, cursor);
+    while end_index < line.length {
+        next_codepoint, next_byte_length := decode_utf8(&line_char_cursor, line, end_index);
+        if !is_text_character(next_codepoint) {
             break;
         }
 
-        end_index++;
+        end_index = utf8_next_char(line, end_index);
     }
 
-    length := end_index - start_index + 1;
+    length := end_index - start_index;
     search_buffer: Array<u8>[length];
     search: string = { length = length; data = search_buffer.data; }
 
     index := 0;
-    each i in start_index..end_index {
+    each i in start_index..end_index - 1 {
         search[index++] = get_char(line, i);
     }
 
@@ -5128,7 +5390,7 @@ u32, u32 get_current_position() {
 
     cursor: u32;
     if line.length
-        cursor = clamp(buffer_window.cursor, 0, line.length - 1);
+        cursor = clamp_normal_cursor(line, buffer_window.cursor);
 
     return line_number, cursor;
 }
@@ -5184,7 +5446,7 @@ adjust_start_line(BufferWindow* window, Workspace* workspace, bool skip_thinking
 
         if line_number == window.line {
             if !thinking {
-                lines := calculate_rendered_lines(max_chars, current_line.length, window.cursor);
+                lines := calculate_rendered_lines(max_chars, utf8_char_count(current_line), utf8_column_at_byte(current_line, window.cursor));
                 // Handle when the line takes up the whole screen
                 if lines >= max_lines {
                     window.start_line = line_number;
@@ -5197,7 +5459,7 @@ adjust_start_line(BufferWindow* window, Workspace* workspace, bool skip_thinking
         }
 
         if !thinking {
-            rendered_lines += calculate_rendered_lines(max_chars, current_line.length);
+            rendered_lines += calculate_rendered_lines(max_chars, utf8_char_count(current_line));
         }
         current_line = current_line.next;
         line_number++;
@@ -5207,7 +5469,7 @@ adjust_start_line(BufferWindow* window, Workspace* workspace, bool skip_thinking
         while starting_line.previous != null && rendered_lines <= scroll_offset {
             window.start_line--;
             starting_line = starting_line.previous;
-            rendered_lines += calculate_rendered_lines(max_chars, starting_line.length);
+            rendered_lines += calculate_rendered_lines(max_chars, utf8_char_count(starting_line));
         }
     }
     else if rendered_lines + scroll_offset > max_lines && current_line != null {
@@ -5228,7 +5490,7 @@ adjust_start_line(BufferWindow* window, Workspace* workspace, bool skip_thinking
             }
 
             if !thinking {
-                rendered_lines_after_current += calculate_rendered_lines(max_chars, end_line.length);
+                rendered_lines_after_current += calculate_rendered_lines(max_chars, utf8_char_count(end_line));
             }
             end_line = end_line.next;
 
@@ -5256,11 +5518,11 @@ adjust_start_line(BufferWindow* window, Workspace* workspace, bool skip_thinking
                     thinking = true;
                 }
                 else {
-                    rendered_lines -= calculate_rendered_lines(max_chars, starting_line.length);
+                    rendered_lines -= calculate_rendered_lines(max_chars, utf8_char_count(starting_line));
                 }
             }
             else {
-                rendered_lines -= calculate_rendered_lines(max_chars, starting_line.length);
+                rendered_lines -= calculate_rendered_lines(max_chars, utf8_char_count(starting_line));
             }
             starting_line = starting_line.next;
         }
@@ -5275,6 +5537,18 @@ calculate_line_digits(Buffer* buffer) {
         digit_count++;
     }
     buffer.line_count_digits = digit_count;
+}
+
+bool is_whitespace(u32 char) #inline {
+    switch char {
+        case ' ';
+        case '\t';
+        case '\r';
+        case '\n';
+            return true;
+    }
+
+    return false;
 }
 
 bool is_whitespace(u8 char) {
@@ -5694,17 +5968,27 @@ bool trim_line(BufferLine* line) {
     return actual_length == 0;
 }
 
-bool is_text_character(u8 char) {
-    if char >= '0' && char <= '9'
+u32 clamp_normal_cursor(BufferLine* line, u32 cursor) #inline {
+    if line == null || line.length == 0 return 0;
+    last := utf8_prev_char(line, cast(u32, line.length));
+    if cursor >= last return last;
+    return utf8_align_cursor(line, cursor);
+}
+
+bool is_text_character(u32 codepoint) {
+    if codepoint >= '0' && codepoint <= '9'
         return true;
 
-    if char >= 'A' && char <= 'Z'
+    if codepoint >= 'A' && codepoint <= 'Z'
         return true;
 
-    if char >= 'a' && char <= 'z'
+    if codepoint >= 'a' && codepoint <= 'z'
         return true;
 
-    return char == '_';
+    if codepoint == '_'
+        return true;
+
+    return codepoint >= 0x80;
 }
 
 BufferLine* get_next_line_with_text(BufferLine* line) {
@@ -5741,7 +6025,7 @@ merge_lines(Buffer* buffer, BufferLine* start_line, BufferLine* end_line, u32 en
         }
         else {
             if delete_end_cursor {
-                beginning_end_line++;
+                beginning_end_line = utf8_next_char(end_line, beginning_end_line);
             }
         }
 

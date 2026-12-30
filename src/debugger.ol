@@ -534,12 +534,15 @@ bool handle_debugger_press(PressState state, KeyCode code, ModCode mod, string c
         case KeyCode.Backspace; {
             if workspace.debugger_data.editing_watch || workspace.debugger_data.editing_variable {
                 if edit_length > 0 && edit_cursor > 0 {
+                    edit_string: string = { length = edit_length; data = edit_buffer.data; }
+                    new_cursor := utf8_prev_char(edit_string, cast(u32, edit_cursor));
+                    delete_length := edit_cursor - new_cursor;
                     if edit_cursor < edit_length {
-                        memory_copy(edit_buffer.data + edit_cursor - 1, edit_buffer.data + edit_cursor, edit_length - edit_cursor);
+                        memory_copy(edit_buffer.data + new_cursor, edit_buffer.data + edit_cursor, edit_length - edit_cursor);
                     }
 
-                    edit_cursor--;
-                    edit_length--;
+                    edit_cursor = new_cursor;
+                    edit_length -= delete_length;
                 }
             }
             else if workspace.debugger_data.view == DebuggerView.Watches {
@@ -551,11 +554,14 @@ bool handle_debugger_press(PressState state, KeyCode code, ModCode mod, string c
         case KeyCode.Delete; {
             if workspace.debugger_data.editing_watch || workspace.debugger_data.editing_variable {
                 if edit_cursor < edit_length {
-                    if edit_cursor < edit_length - 1 {
-                        memory_copy(edit_buffer.data + edit_cursor, edit_buffer.data + edit_cursor + 1, edit_length - edit_cursor - 1);
+                    edit_string: string = { length = edit_length; data = edit_buffer.data; }
+                    next_cursor := utf8_next_char(edit_string, cast(u32, edit_cursor));
+                    delete_length := next_cursor - edit_cursor;
+                    if next_cursor < edit_length {
+                        memory_copy(edit_buffer.data + edit_cursor, edit_buffer.data + next_cursor, edit_length - next_cursor);
                     }
 
-                    edit_length--;
+                    edit_length -= delete_length;
                 }
             }
             else if workspace.debugger_data.view == DebuggerView.Watches {
@@ -566,7 +572,8 @@ bool handle_debugger_press(PressState state, KeyCode code, ModCode mod, string c
         }
         case KeyCode.Left; {
             if workspace.debugger_data.editing_watch || workspace.debugger_data.editing_variable {
-                edit_cursor = clamp(edit_cursor - 1, 0, edit_length);
+                edit_string: string = { length = edit_length; data = edit_buffer.data; }
+                edit_cursor = utf8_prev_char(edit_string, cast(u32, edit_cursor));
                 return true;
             }
             else if !workspace.debugger_data.command_executing {
@@ -600,7 +607,8 @@ bool handle_debugger_press(PressState state, KeyCode code, ModCode mod, string c
         }
         case KeyCode.Right; {
             if workspace.debugger_data.editing_watch || workspace.debugger_data.editing_variable {
-                edit_cursor = clamp(edit_cursor + 1, 0, edit_length);
+                edit_string: string = { length = edit_length; data = edit_buffer.data; }
+                edit_cursor = utf8_next_char(edit_string, cast(u32, edit_cursor));
                 return true;
             }
             else if !workspace.debugger_data.command_executing {

@@ -435,7 +435,7 @@ move_command_cursor(bool append, bool boundary) {
         }
     }
     else if append {
-        command_prompt_buffer.cursor++;
+        command_prompt_buffer.cursor = utf8_next_char(buffer_string, cast(u32, command_prompt_buffer.cursor));
     }
 
     command_prompt_buffer.cursor = clamp(command_prompt_buffer.cursor, 0, buffer_string.length);
@@ -491,12 +491,15 @@ bool handle_command_press(PressState state, KeyCode code, ModCode mod, string ch
                 set_buffer_value();
                 if command_prompt_buffer.length > 0 {
                     if command_prompt_buffer.cursor > 0 {
+                        buffer_string: string = { length = command_prompt_buffer.length; data = command_prompt_buffer.buffer.data; }
+                        new_cursor := utf8_prev_char(buffer_string, cast(u32, command_prompt_buffer.cursor));
+                        delete_length := command_prompt_buffer.cursor - new_cursor;
                         if command_prompt_buffer.cursor < command_prompt_buffer.length {
-                            memory_copy(command_prompt_buffer.buffer.data + command_prompt_buffer.cursor - 1, command_prompt_buffer.buffer.data + command_prompt_buffer.cursor, command_prompt_buffer.length - command_prompt_buffer.cursor);
+                            memory_copy(command_prompt_buffer.buffer.data + new_cursor, command_prompt_buffer.buffer.data + command_prompt_buffer.cursor, command_prompt_buffer.length - command_prompt_buffer.cursor);
                         }
 
-                        command_prompt_buffer.cursor--;
-                        command_prompt_buffer.length--;
+                        command_prompt_buffer.cursor = new_cursor;
+                        command_prompt_buffer.length -= delete_length;
                     }
                     else {
                         update_list = false;
@@ -513,10 +516,13 @@ bool handle_command_press(PressState state, KeyCode code, ModCode mod, string ch
                 set_buffer_value();
                 if command_prompt_buffer.length > 0 {
                     if command_prompt_buffer.cursor < command_prompt_buffer.length {
-                        if command_prompt_buffer.cursor < command_prompt_buffer.length - 1 {
-                            memory_copy(command_prompt_buffer.buffer.data + command_prompt_buffer.cursor, command_prompt_buffer.buffer.data + command_prompt_buffer.cursor + 1, command_prompt_buffer.length - command_prompt_buffer.cursor - 1);
+                        buffer_string: string = { length = command_prompt_buffer.length; data = command_prompt_buffer.buffer.data; }
+                        next_cursor := utf8_next_char(buffer_string, cast(u32, command_prompt_buffer.cursor));
+                        delete_length := next_cursor - command_prompt_buffer.cursor;
+                        if next_cursor < command_prompt_buffer.length {
+                            memory_copy(command_prompt_buffer.buffer.data + command_prompt_buffer.cursor, command_prompt_buffer.buffer.data + next_cursor, command_prompt_buffer.length - next_cursor);
                         }
-                        command_prompt_buffer.length--;
+                        command_prompt_buffer.length -= delete_length;
                     }
                     else {
                         update_list = false;
@@ -555,12 +561,12 @@ bool handle_command_press(PressState state, KeyCode code, ModCode mod, string ch
             }
             case KeyCode.Left; {
                 buffer_string, _ := get_buffer_string();
-                command_prompt_buffer.cursor = clamp(command_prompt_buffer.cursor - 1, 0, buffer_string.length);
+                command_prompt_buffer.cursor = utf8_prev_char(buffer_string, cast(u32, command_prompt_buffer.cursor));
                 update_list = false;
             }
             case KeyCode.Right; {
                 buffer_string, _ := get_buffer_string();
-                command_prompt_buffer.cursor = clamp(command_prompt_buffer.cursor + 1, 0, buffer_string.length);
+                command_prompt_buffer.cursor = utf8_next_char(buffer_string, cast(u32, command_prompt_buffer.cursor));
                 update_list = false;
             }
             case KeyCode.Enter; {

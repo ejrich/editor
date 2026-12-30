@@ -70,7 +70,11 @@ bool handle_terminal_press(PressState state, KeyCode code, ModCode mod, string c
                 workspace.terminal_data.writing = false;
             case KeyCode.Backspace; {
                 if workspace.terminal_data.command_write_cursor > workspace.terminal_data.command_start_index {
-                    workspace.terminal_data.command_write_cursor = delete_from_line(workspace.terminal_data.command_line, workspace.terminal_data.command_write_cursor - 1, workspace.terminal_data.command_write_cursor, false);
+                    delete_start := utf8_prev_char(workspace.terminal_data.command_line, cast(u32, workspace.terminal_data.command_write_cursor));
+                    if delete_start < workspace.terminal_data.command_start_index {
+                        delete_start = workspace.terminal_data.command_start_index;
+                    }
+                    workspace.terminal_data.command_write_cursor = delete_from_line(workspace.terminal_data.command_line, delete_start, workspace.terminal_data.command_write_cursor, false);
                 }
             }
             case KeyCode.Tab; {
@@ -81,7 +85,8 @@ bool handle_terminal_press(PressState state, KeyCode code, ModCode mod, string c
             }
             case KeyCode.Delete; {
                 if workspace.terminal_data.command_write_cursor < workspace.terminal_data.command_line.length {
-                    delete_from_line(workspace.terminal_data.command_line, workspace.terminal_data.command_write_cursor, workspace.terminal_data.command_write_cursor + 1, false);
+                    delete_end := utf8_next_char(workspace.terminal_data.command_line, cast(u32, workspace.terminal_data.command_write_cursor));
+                    delete_from_line(workspace.terminal_data.command_line, workspace.terminal_data.command_write_cursor, delete_end, false);
                 }
             }
             case KeyCode.Up; {
@@ -97,11 +102,13 @@ bool handle_terminal_press(PressState state, KeyCode code, ModCode mod, string c
                 }
             }
             case KeyCode.Left; {
-                workspace.terminal_data.command_write_cursor = clamp(workspace.terminal_data.command_write_cursor - 1, workspace.terminal_data.command_start_index, workspace.terminal_data.command_line.length);
+                prev_cursor := utf8_prev_char(workspace.terminal_data.command_line, cast(u32, workspace.terminal_data.command_write_cursor));
+                workspace.terminal_data.command_write_cursor = clamp(cast(int, prev_cursor), workspace.terminal_data.command_start_index, cast(int, workspace.terminal_data.command_line.length));
                 workspace.terminal_data.buffer_window.cursor = workspace.terminal_data.command_write_cursor;
             }
             case KeyCode.Right; {
-                workspace.terminal_data.command_write_cursor = clamp(workspace.terminal_data.command_write_cursor + 1, workspace.terminal_data.command_start_index, workspace.terminal_data.command_line.length);
+                next_cursor := utf8_next_char(workspace.terminal_data.command_line, cast(u32, workspace.terminal_data.command_write_cursor));
+                workspace.terminal_data.command_write_cursor = clamp(cast(int, next_cursor), workspace.terminal_data.command_start_index, cast(int, workspace.terminal_data.command_line.length));
                 workspace.terminal_data.buffer_window.cursor = workspace.terminal_data.command_write_cursor;
             }
             default; {
@@ -136,9 +143,9 @@ bool change_terminal_cursor(bool append, bool boundary) {
         }
     }
     else {
-        workspace.terminal_data.command_write_cursor = workspace.terminal_data.buffer_window.cursor;
+        workspace.terminal_data.command_write_cursor = clamp(workspace.terminal_data.buffer_window.cursor, workspace.terminal_data.command_start_index, workspace.terminal_data.command_line.length);
         if append {
-            workspace.terminal_data.command_write_cursor++;
+            workspace.terminal_data.command_write_cursor = cast(int, utf8_next_char(workspace.terminal_data.command_line, cast(u32, workspace.terminal_data.command_write_cursor)));
         }
 
         workspace.terminal_data.command_write_cursor = clamp(workspace.terminal_data.command_write_cursor, workspace.terminal_data.command_start_index, workspace.terminal_data.command_line.length);

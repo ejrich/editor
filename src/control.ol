@@ -133,7 +133,7 @@ bool handle_key_command(PressState state, KeyCode code, ModCode mod, string char
             }
         }
         case KeyCommand.Replace; {
-            replace_characters(char[0]);
+            replace_characters(char);
             edit_mode = EditMode.Normal;
             result = true;
         }
