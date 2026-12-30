@@ -35,6 +35,7 @@ init_display() {
         XRRFreeMonitors(monitors);
 
         UTF8_STRING = XInternAtom(window.handle, "UTF8_STRING", 0);
+        TARGETS = XInternAtom(window.handle, "TARGETS", 0);
         CLIPBOARD = XInternAtom(window.handle, "CLIPBOARD", 0);
         XSEL_DATA = XInternAtom(window.handle, "XSEL_DATA", 0);
         xfd = XConnectionNumber(window.handle);
@@ -126,22 +127,35 @@ create_window() {
 
         XConvertSelection(window.handle, CLIPBOARD, UTF8_STRING, XSEL_DATA, window.window, 0);
 
+        setlocale(0, "".data);
+        XSetLocaleModifiers("".data);
+        xim = XOpenIM(window.handle, null, null, null);
+        if xim {
+            input_style: u64 = XIMPreeditNothing | XIMStatusNothing;
+            xic = XCreateIC(xim, "inputStyle".data, input_style, "clientWindow".data, window.window, "focusWindow".data, window.window, null);
+            if xic {
+                XSetICFocus(xic);
+            }
+        }
+
         XMapRaised(window.handle, window.window);
     }
     else #if os == OS.Windows {
         hinstance := GetModuleHandleA(null);
-        window_class: WNDCLASSEXA = {
-            cbSize = size_of(WNDCLASSEXA);
+        wide_app_name := utf8_to_utf16_temp(application_name);
+        wide_icon_name := utf8_to_utf16_temp("editor");
+        window_class: WNDCLASSEXW = {
+            cbSize = size_of(WNDCLASSEXW);
             style = WindowClassStyle.CS_VREDRAW | WindowClassStyle.CS_HREDRAW;
             lpfnWndProc = handle_window_inputs;
             hInstance = hinstance;
-            hIcon = LoadIconA(hinstance, "editor");
-            hCursor = LoadCursorA(null, 32512);
-            lpszClassName = application_name.data;
+            hIcon = LoadIconW(hinstance, wide_icon_name);
+            hCursor = LoadCursorW(null, 32512);
+            lpszClassName = wide_app_name;
         }
-        RegisterClassExA(&window_class);
+        RegisterClassExW(&window_class);
 
-        window.handle = CreateWindowExA(ExtendedWindowStyle.WS_EX_LAYERED, application_name, application_name, WindowStyle.WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, settings.window_width, settings.window_height, null, null, hinstance, null);
+        window.handle = CreateWindowExW(ExtendedWindowStyle.WS_EX_LAYERED, wide_app_name, wide_app_name, WindowStyle.WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, settings.window_width, settings.window_height, null, null, hinstance, null);
         ShowWindow(window.handle, WindowShow.SW_NORMAL);
 
         margins: MARGINS = {
@@ -160,6 +174,14 @@ create_window() {
 
 close_window() {
     #if os == OS.Linux {
+        if xic {
+            XDestroyIC(xic);
+            xic = null;
+        }
+        if xim {
+            XCloseIM(xim);
+            xim = null;
+        }
         XFreeGC(window.handle, window.graphics_context);
         XDestroyWindow(window.handle, window.window);
         // XCloseDisplay(window.handle);
@@ -198,6 +220,7 @@ handle_inputs() {
 
         while XPending(window.handle) {
             XNextEvent(window.handle, &event);
+            if XFilterEvent(&event, 0) != 0 continue;
 
             switch event.type {
                 case XEventType.KeyPress; {
@@ -210,9 +233,29 @@ handle_inputs() {
                     keysym := XLookupKeysym(&event.xkey, 0);
                     key_code, mod_code := convert_codes(keysym, event.xkey.state);
 
-                    char: CArray<u8>[4]; // Allow utf-8
-                    c := XLookupString(&event.xkey, &char, 4, null, null);
-                    str: string = { length = c; data = &char; }
+                    char_buffer: CArray<u8>[64];
+                    str: string;
+                    if xic {
+                        status: s32;
+                        lookup_keysym: u64;
+                        count := Xutf8LookupString(xic, &event.xkey, &char_buffer, char_buffer.length, &lookup_keysym, &status);
+                        if count > 0 && (status == XLookupChars || status == XLookupBoth) {
+                            str = { length = count; data = &char_buffer; }
+                        }
+                        else if status == XBufferOverflow && count > 0 {
+                            overflow_buffer: u8* = temp_allocate(cast(u64, count));
+                            count = Xutf8LookupString(xic, &event.xkey, overflow_buffer, count, &lookup_keysym, &status);
+                            if count > 0 && (status == XLookupChars || status == XLookupBoth) {
+                                str = { length = count; data = overflow_buffer; }
+                            }
+                        }
+                    }
+                    else {
+                        count := XLookupString(&event.xkey, &char_buffer, char_buffer.length, null, null);
+                        if count > 0 {
+                            str = { length = count; data = &char_buffer; }
+                        }
+                    }
 
                     handle_key_event(state, key_code, mod_code, str);
                 }
@@ -277,32 +320,22 @@ handle_inputs() {
                     XUngrabKeyboard(window.handle, 0);
                 }
                 case XEventType.FocusIn; {
+                    if xic {
+                        XSetICFocus(xic);
+                    }
                     selection_owner := XGetSelectionOwner(window.handle, CLIPBOARD);
                     if selection_owner != window.window {
-                        request_event: XSelectionRequestEvent = {
-                            type = XEventType.SelectionRequest;
-                            serial = event.xfocus.serial;
-                            send_event = event.xfocus.send_event;
-                            display = window.handle;
-                            owner = selection_owner;
-                            requestor = window.window;
-                            selection = CLIPBOARD;
-                            target = UTF8_STRING;
-                            property = CLIPBOARD;
-                            time = 0;
-                        }
-                        XSendEvent(window.handle, selection_owner, 0, 0, cast(XEvent*, &request_event));
+                        XConvertSelection(window.handle, CLIPBOARD, UTF8_STRING, XSEL_DATA, window.window, 0);
+                    }
+                }
+                case XEventType.FocusOut; {
+                    if xic {
+                        XUnsetICFocus(xic);
                     }
                 }
                 case XEventType.SelectionRequest; {
                     request := event.xselectionrequest;
                     if XGetSelectionOwner(window.handle, CLIPBOARD) == window.window && request.selection == CLIPBOARD {
-                        if request.property != 0 {
-                            if request.target != UTF8_STRING
-                                XChangeProperty(request.display, request.requestor, request.property, 4, 32, 0, cast(u8*, &UTF8_STRING), 1);
-                            else
-                                XChangeProperty(request.display, request.requestor, request.property, request.target, 8, 0, clipboard.value.data, clipboard.value.length);
-                        }
                         send_event: XSelectionEvent = {
                             type = XEventType.SelectionNotify;
                             serial = request.serial;
@@ -313,6 +346,20 @@ handle_inputs() {
                             target = request.target;
                             property = request.property;
                             time = request.time;
+                        }
+                        if request.property != 0 {
+                            if request.target == TARGETS {
+                                supported_targets: CArray<s64>[2];
+                                supported_targets[0] = TARGETS;
+                                supported_targets[1] = UTF8_STRING;
+                                XChangeProperty(request.display, request.requestor, request.property, 4, 32, 0, cast(u8*, &supported_targets), 2);
+                            }
+                            else if request.target == UTF8_STRING {
+                                XChangeProperty(request.display, request.requestor, request.property, request.target, 8, 0, clipboard.value.data, clipboard.value.length);
+                            }
+                            else {
+                                send_event.property = 0;
+                            }
                         }
                         XSendEvent(window.handle, request.requestor, 0, 0, cast(XEvent*, &send_event));
                     }
@@ -346,14 +393,14 @@ handle_inputs() {
 
         WaitMessage();
 
-        while PeekMessageA(&message, null, 0, 0, RemoveMsg.PM_REMOVE) {
+        while PeekMessageW(&message, null, 0, 0, RemoveMsg.PM_REMOVE) {
             if message.message == MessageType.WM_QUIT {
                 signal_shutdown();
                 return;
             }
 
             TranslateMessage(&message);
-            DispatchMessageA(&message);
+            DispatchMessageW(&message);
         }
     }
 }
@@ -364,7 +411,7 @@ trigger_window_update() {
         write(window_update_write_pipe, &ping, 1);
     }
     #if os == OS.Windows {
-        SendNotifyMessageA(window.handle, MessageType.WM_USER, 0, 0);
+        SendNotifyMessageW(window.handle, MessageType.WM_USER, 0, 0);
     }
 }
 
@@ -394,11 +441,20 @@ float, float get_cursor_position() {
 
 #if os == OS.Linux {
     UTF8_STRING: s64;
+    TARGETS: s64;
     XSEL_DATA: s64;
     xfd: u64;
+    xim: XIM*;
+    xic: XIC*;
     window_update_read_pipe: int;
     window_update_write_pipe: int;
     fd_listen_count: int;
+
+    XIMPreeditNothing: u64 = 0x0008; #const
+    XIMStatusNothing: u64  = 0x0400; #const
+    XBufferOverflow: s32   = -1; #const
+    XLookupChars: s32      = 2; #const
+    XLookupBoth: s32       = 4; #const
 
     struct BitmapHeader {
         magic: u16;
@@ -512,7 +568,28 @@ float, float convert_coordinates(int x, int y) {
     }
 }
 else #if os == OS.Windows {
-    key_state: Array<u8>[256];
+    u16* utf8_to_utf16_temp(string text) {
+        buffer: u16* = temp_allocate(cast(u64, text.length + 1) * 2);
+        write_index: u64 = 0;
+        read_index: u64 = 0;
+        while read_index < text.length {
+            codepoint, byte_length := decode_utf8(text, read_index);
+            read_index += byte_length;
+            if codepoint < 0x10000 {
+                buffer[write_index++] = cast(u16, codepoint);
+            }
+            else {
+                adjusted := codepoint - 0x10000;
+                buffer[write_index++] = cast(u16, 0xD800 | (adjusted >> 10));
+                buffer[write_index++] = cast(u16, 0xDC00 | (adjusted & 0x3FF));
+            }
+        }
+        buffer[write_index] = 0;
+        return buffer;
+    }
+
+    ignore_next_wm_char := false;
+    pending_high_surrogate: u32 = 0;
 
     s64 handle_window_inputs(Handle* handle, MessageType message, u64 wParam, s64 lParam) {
         result: s64 = 0;
@@ -535,16 +612,43 @@ else #if os == OS.Windows {
                 if lParam & 0x40000000 state |= PressState.Held;
 
                 key_code, mod_code := convert_codes(wParam, lParam);
-
-                GetKeyboardState(key_state.data);
-                char: CArray<u8>[2];
-                c := ToAscii(wParam, 0, key_state.data, &char, 0);
+                ignore_next_wm_char = !is_accepting_text_input();
                 str: string;
-                if c > 0 {
-                    str = { length = c; data = &char; }
-                }
 
                 handle_key_event(state, key_code, mod_code, str);
+            }
+            case MessageType.WM_CHAR; {
+                if ignore_next_wm_char {
+                    ignore_next_wm_char = false;
+                    return 0;
+                }
+
+                code_unit := cast(u32, wParam & 0xFFFF);
+                codepoint: u32 = 0;
+                if code_unit >= 0xD800 && code_unit <= 0xDBFF {
+                    pending_high_surrogate = code_unit;
+                    return 0;
+                }
+                else if code_unit >= 0xDC00 && code_unit <= 0xDFFF {
+                    if pending_high_surrogate != 0 {
+                        codepoint = 0x10000 + ((pending_high_surrogate - 0xD800) << 10) + (code_unit - 0xDC00);
+                        pending_high_surrogate = 0;
+                    }
+                    else {
+                        return 0;
+                    }
+                }
+                else {
+                    pending_high_surrogate = 0;
+                    codepoint = code_unit;
+                }
+
+                if codepoint >= 0x20 && codepoint != 0x7F {
+                    utf8_buffer: CArray<u8>[4];
+                    utf8_length := encode_utf8(codepoint, &utf8_buffer);
+                    str: string = { length = utf8_length; data = &utf8_buffer; }
+                    handle_key_event(PressState.Down, KeyCode.Unhandled, ModCode.None, str);
+                }
             }
             case MessageType.WM_KEYUP;
             case MessageType.WM_SYSKEYUP; {
@@ -595,7 +699,7 @@ else #if os == OS.Windows {
                 }
             }
             default;
-                result = DefWindowProcA(handle, message, wParam, lParam);
+                result = DefWindowProcW(handle, message, wParam, lParam);
         }
 
         return result;

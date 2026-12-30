@@ -7,9 +7,42 @@ handle_window_resize() {
     resize_buffers();
 }
 
+bool is_printable_utf8(string char) #inline {
+    if char.length == 0 return false;
+    if char[0] < 0x20 || char[0] == 0x7F return false;
+    return true;
+}
+
+bool is_accepting_text_input() {
+    if edit_mode == EditMode.Insert || edit_mode == EditMode.BlockInsert {
+        return true;
+    }
+
+    if current_command_mode != CommandMode.None && current_command_mode != CommandMode.FindAndReplaceConfirm {
+        return true;
+    }
+
+    workspace := get_workspace();
+    if workspace.debugger_data.running && workspace.bottom_window_selected && workspace.debugger_data.views_focused {
+        if workspace.debugger_data.editing_watch || workspace.debugger_data.editing_variable {
+            return true;
+        }
+    }
+
+    if workspace.terminal_data.displaying && workspace.bottom_window_selected && workspace.terminal_data.writing {
+        return true;
+    }
+
+    if key_command.command == KeyCommand.FindChar || key_command.command == KeyCommand.UntilChar || key_command.command == KeyCommand.Replace {
+        return true;
+    }
+
+    return false;
+}
+
 handle_key_event(PressState state, KeyCode code, ModCode mod, string char) {
     // log("Key % is % with mod %!\n", code, state, mod);
-    if code == KeyCode.Unhandled return;
+    if code == KeyCode.Unhandled && !is_printable_utf8(char) return;
 
     if state & PressState.Down {
         if edit_mode == EditMode.Insert || edit_mode == EditMode.BlockInsert {
@@ -50,7 +83,7 @@ handle_key_event(PressState state, KeyCode code, ModCode mod, string char) {
                 }
             }
 
-            if cast(u32, code) >= ' ' && char.length > 0 {
+            if (code == KeyCode.Unhandled || cast(u32, code) >= ' ') && is_printable_utf8(char) {
                 if (mod & ModCode.Control) != ModCode.Control {
                     if edit_mode == EditMode.BlockInsert
                         add_text_to_block(char);
@@ -132,7 +165,9 @@ handle_key_event(PressState state, KeyCode code, ModCode mod, string char) {
             }
         }
 
-        handle_keybind_event(code, mod);
+        if code != KeyCode.Unhandled {
+            handle_keybind_event(code, mod);
+        }
     }
 }
 
