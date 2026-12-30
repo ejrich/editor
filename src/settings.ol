@@ -46,7 +46,6 @@ struct Settings {
     syntax_aqua_color: u32;
     [color]
     syntax_orange_color: u32;
-    reactive_render: bool;
     agent_api_urls: string;
     agent_api_tokens: string;
     agent_api_types: string;
@@ -553,7 +552,6 @@ get_default_settings() {
         syntax_purple_color = 0xFFFFFF;
         syntax_aqua_color = 0xFFFFFF;
         syntax_orange_color = 0xFFFFFF;
-        reactive_render = true;
     }
 
     settings = default_settings;

@@ -23,6 +23,15 @@ init_exception_handler() {
     process_handle: Handle*;
 
     int exception_handler(EXCEPTION_POINTERS* exception_info) {
+        if exception_info != null && exception_info.ExceptionRecord != null {
+            code := cast(u32, exception_info.ExceptionRecord.ExceptionCode);
+            // Ignore non-error exceptions (e.g. OutputDebugStringW 0x4001000A, OutputDebugStringA 0x40010006,
+            // thread naming 0x406D1388, breakpoints 0x80000003) and C++ exceptions (0xE06D7363) thrown/caught by DLLs
+            if code < 0xC0000000 || code == 0xE06D7363 {
+                return 0;
+            }
+        }
+
         stack_frames := 100; #const
         stack: Array<void*>[stack_frames];
 

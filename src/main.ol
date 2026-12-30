@@ -22,6 +22,7 @@
 #import "terminal.ol"
 #import "text.ol"
 #import "thread_pool.ol"
+#import "utf8.ol"
 #import "window.ol"
 #import "workspaces.ol"
 
@@ -84,6 +85,7 @@ main() {
             }
 
             draw_performance_stats(average_frame_time, frequency);
+            flush_font_texture_updates();
             submit_frame();
         }
     }

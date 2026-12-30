@@ -131,7 +131,7 @@ string, bool reload_all_files() {
     buffer := workspace.scratch_buffer.next;
     while buffer {
         if !buffer.closed {
-            open_file_buffer(buffer.relative_path, false, true);
+            get_or_open_file_buffer(workspace, buffer.relative_path, buffer.relative_path, false, true);
         }
         buffer = buffer.next;
     }

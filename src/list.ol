@@ -287,9 +287,7 @@ draw_list_entries() {
             list.draw(entry, x, y, max_chars_per_line);
         }
         else {
-            if entry.name.length > max_chars_per_line {
-                entry.name.length = max_chars_per_line;
-            }
+            entry.name.length = utf8_truncate_byte_length(entry.name, max_chars_per_line);
 
             render_text(entry.name, settings.font_size, x, y, appearance.font_color, vec4());
         }

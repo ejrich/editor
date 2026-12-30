@@ -16,7 +16,7 @@ The main goal of this editor is to be everything you need while being extremely 
 * File Finder
 * Search
 * Hex View for binary files
-* Coding Agent Support (coming soon!)
+* Coding Agent Support
 
 ## Workspaces
 
@@ -54,7 +54,6 @@ The `settings` file has the following options:
 * syntax_purple_color
 * syntax_aqua_color
 * syntax_orange_color
-* reactive_render
 
 > All *_color settings are RGB hex values
 

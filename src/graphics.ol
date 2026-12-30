@@ -968,6 +968,75 @@ Texture create_texture(void* buffer, int width, int height, int channels, int in
     return texture;
 }
 
+struct TextureRegionUpdate {
+    x: int;
+    y: int;
+    width: int;
+    height: int;
+    buffer_offset: u64;
+}
+
+update_texture_region(Texture texture, void* buffer, int x, int y, int width, int height, int channels, int index = 0) {
+    if width <= 0 || height <= 0 return;
+
+    regions: Array<TextureRegionUpdate> = [{
+        x = x;
+        y = y;
+        width = width;
+        height = height;
+        buffer_offset = 0;
+    }]
+    update_texture_regions(texture, buffer, cast(u64, width) * cast(u64, height) * cast(u64, channels), regions, channels, index);
+}
+
+update_texture_regions(Texture texture, void* buffer, u64 buffer_size, Array<TextureRegionUpdate> regions, int channels, int index = 0) {
+    if regions.length == 0 || buffer_size == 0 return;
+
+    format: VkFormat;
+    switch channels {
+        case 1; format = VkFormat.VK_FORMAT_R8_UNORM;
+        case 2; format = VkFormat.VK_FORMAT_R8G8_UNORM;
+        case 4; format = VkFormat.VK_FORMAT_R8G8B8A8_UNORM;
+        default; {
+            log("Unable to determine texture format from given number of channels %\n", channels);
+            exit_program(1);
+        }
+    }
+
+    wait_for_graphics_idle();
+
+    staging_buffer := create_buffer(buffer_size, VkBufferUsageFlagBits.VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VkMemoryPropertyFlagBits.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+
+    data: void*;
+    vkMapMemory(device, staging_buffer.memory, 0, buffer_size, 0, &data);
+    memory_copy(data, buffer, buffer_size);
+    vkUnmapMemory(device, staging_buffer.memory);
+
+    command_pool := graphics_command_pools[index];
+    command_buffer := begin_single_time_commands(command_pool);
+
+    transition_image_layout(texture.image, format, VkImageLayout.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, command_buffer = command_buffer);
+
+    copy_regions: Array<VkBufferImageCopy>[regions.length];
+    each region, i in regions {
+        copy_region: VkBufferImageCopy = {
+            bufferOffset = region.buffer_offset;
+            imageSubresource = { aspectMask = VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT; mipLevel = 0; baseArrayLayer = 0; layerCount = 1; }
+            imageOffset = { x = region.x; y = region.y; z = 0; }
+            imageExtent = { width = region.width; height = region.height; depth = 1; }
+        }
+        copy_regions[i] = copy_region;
+    }
+
+    vkCmdCopyBufferToImage(command_buffer, staging_buffer.buffer, texture.image, VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, cast(u32, copy_regions.length), copy_regions.data);
+
+    transition_image_layout(texture.image, format, VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VkImageLayout.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 1, command_buffer = command_buffer);
+
+    end_single_time_commands(command_buffer, command_pool, submit_to_graphics_queue, index);
+
+    destroy_buffer(staging_buffer);
+}
+
 destroy_texture(Texture texture) {
     vkDestroyImage(device, texture.image, &allocator);
     vkFreeMemory(device, texture.image_memory, &allocator);
@@ -2349,6 +2418,12 @@ transition_image_layout(VkImage* image, VkFormat format, VkImageLayout old_layou
         barrier.dstAccessMask = VkAccessFlagBits.VK_ACCESS_SHADER_READ_BIT;
         source_stage = VkPipelineStageFlagBits.VK_PIPELINE_STAGE_TRANSFER_BIT;
         destination_stage = VkPipelineStageFlagBits.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    }
+    else if old_layout == VkImageLayout.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && new_layout == VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL {
+        barrier.srcAccessMask = VkAccessFlagBits.VK_ACCESS_SHADER_READ_BIT;
+        barrier.dstAccessMask = VkAccessFlagBits.VK_ACCESS_TRANSFER_WRITE_BIT;
+        source_stage = VkPipelineStageFlagBits.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        destination_stage = VkPipelineStageFlagBits.VK_PIPELINE_STAGE_TRANSFER_BIT;
     }
     else if old_layout == VkImageLayout.VK_IMAGE_LAYOUT_UNDEFINED && new_layout == VkImageLayout.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL {
         barrier.dstAccessMask = VkAccessFlagBits.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VkAccessFlagBits.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;

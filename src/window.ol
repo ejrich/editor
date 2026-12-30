@@ -178,7 +178,7 @@ handle_inputs() {
         next_key_is_held := false;
         event: XEvent;
 
-        if settings.reactive_render && XPending(window.handle) == 0 {
+        if XPending(window.handle) == 0 {
             fd_set: Fd_Set;
             clear_fd_set(&fd_set);
 
@@ -344,9 +344,7 @@ handle_inputs() {
     else #if os == OS.Windows {
         message: MSG;
 
-        if settings.reactive_render {
-            WaitMessage();
-        }
+        WaitMessage();
 
         while PeekMessageA(&message, null, 0, 0, RemoveMsg.PM_REMOVE) {
             if message.message == MessageType.WM_QUIT {

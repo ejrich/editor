@@ -14,11 +14,13 @@ init_text() {
     }
 
     create_semaphore(&font.handle_mutex, initial_value = 1);
+    init_fallback_fonts();
     set_font(settings.font);
 }
 
 deinit_text() {
     deinit_font();
+    deinit_fallback_fonts();
     FT_Done_FreeType(library);
 }
 
@@ -33,8 +35,14 @@ resize_font_glyphs() {
     while texture {
         if texture.loaded {
             adjust_texture_to_window(texture);
+            adjust_glyph_to_window(&texture.fallback_glyph);
             each glyph in texture.glyphs {
                 adjust_glyph_to_window(&glyph);
+            }
+            each entry in texture.unicode_glyphs {
+                if entry.occupied {
+                    adjust_glyph_to_window(&entry.glyph);
+                }
             }
         }
 
@@ -53,6 +61,28 @@ bool is_font_ready(u32 size) {
     return font_texture != null;
 }
 
+flush_font_texture_updates() {
+    texture := font.font_texture_start;
+    while texture {
+        if texture.loaded && texture.pending_updates.length > 0 {
+            update_texture_regions(texture.texture, texture.pending_pixel_buffer, texture.pending_pixel_length, texture.pending_updates, 1, 0);
+
+            free_allocation(texture.pending_updates.data);
+            texture.pending_updates.data = null;
+            texture.pending_updates.length = 0;
+
+            if texture.pending_pixel_buffer {
+                free_allocation(texture.pending_pixel_buffer);
+                texture.pending_pixel_buffer = null;
+                texture.pending_pixel_length = 0;
+                texture.pending_pixel_capacity = 0;
+            }
+        }
+
+        texture = texture.next;
+    }
+}
+
 float render_text(u32 size, float x, float y, Vector4 color, Vector4 background_color, string format, TextAlignment alignment = TextAlignment.Left, Params args) {
     text := format_string(format, temp_allocate, args);
     return render_text(text, size, x, y, color, background_color, alignment);
@@ -68,14 +98,15 @@ float render_text(string text, u32 size, float x, float y, Vector4 color, Vector
     // Create the glyphs for the text string
     quad_data: Array<QuadInstanceData>[text.length];
 
-    i, length, line_start, line_length := 0;
+    i: u64 = 0;
+    length, line_start, line_length := 0;
     x_start := x;
     y_start := y;
-    glyphs := font_texture.glyphs;
 
     while i < text.length {
-        char := text[i++];
-        if char == '\n' {
+        codepoint, byte_length := decode_utf8(text, i);
+        i += byte_length;
+        if codepoint == '\n' {
             adjust_line_and_draw_background(font_texture, quad_data, line_start, line_length, alignment, x_start, x, y, background_color);
             line_start = length;
             line_length = 0;
@@ -84,24 +115,28 @@ float render_text(string text, u32 size, float x, float y, Vector4 color, Vector
             continue;
         }
 
-        if char < glyphs.length {
-            glyph := glyphs[char];
-            if glyph.quad_dimensions.x > 0 && glyph.quad_dimensions.y > 0 {
-                line_length++;
-                x_pos := x + glyph.quad_adjust.x;
-                y_pos := y - glyph.quad_adjust.y;
+        glyph := get_glyph(font_texture, codepoint);
+        glyph_x := x;
+        if glyph.is_combining && x > x_start {
+            glyph_x = x - font_texture.quad_advance;
+        }
+        if glyph.quad_dimensions.x > 0 && glyph.quad_dimensions.y > 0 {
+            line_length++;
+            x_pos := glyph_x + glyph.quad_adjust.x;
+            y_pos := y - glyph.quad_adjust.y;
 
-                quad_data[length++] = {
-                    color = color; position = { x = x_pos; y = y_pos; z = 0.0; } flags = QuadFlags.SingleChannel;
-                    width = glyph.quad_dimensions.x;
-                    height = glyph.quad_dimensions.y;
-                    bottom_left_texture_coord = glyph.bottom_left_texture_coord;
-                    top_right_texture_coord = glyph.top_right_texture_coord;
-                }
+            quad_data[length++] = {
+                color = color; position = { x = x_pos; y = y_pos; z = 0.0; } flags = QuadFlags.SingleChannel;
+                width = glyph.quad_dimensions.x;
+                height = glyph.quad_dimensions.y;
+                bottom_left_texture_coord = glyph.bottom_left_texture_coord;
+                top_right_texture_coord = glyph.top_right_texture_coord;
             }
         }
 
-        x += font_texture.quad_advance;
+        if !glyph.is_combining {
+            x += font_texture.quad_advance;
+        }
     }
 
     if length == 0 return x;
@@ -290,13 +325,15 @@ u32 render_line(RenderLineState* state, BufferLine* line, float x, float y, u32 
     if cursor >= 0 {
         rendered_line_count: u32 = 1;
         if line.length {
-            length := line.length;
-            if cursor == length length++;
+            char_count := utf8_char_count(line);
+            cursor_column := utf8_column_at_byte(line, cast(u32, cursor));
+            length := char_count;
+            if cursor_column == length length++;
 
             rendered_line_count = length / max_chars_per_line;
             if length % max_chars_per_line rendered_line_count++;
 
-            cursor_line := cursor / max_chars_per_line + 1;
+            cursor_line := cursor_column / max_chars_per_line + 1;
 
             if cursor_line > lines_available {
                 adjust := cursor_line - lines_available;
@@ -422,13 +459,21 @@ draw_cursor(float x, float y, Vector4 color) {
 
 
 struct Font {
+    name: string;
     handle: FT_Face*;
+    file_data: u8*;
     handle_mutex: Semaphore;
     char_count: int;
     font_texture_start: FontTexture*;
 }
 
 font: Font;
+
+struct UnicodeGlyphEntry {
+    codepoint: u32;
+    occupied: bool;
+    glyph: Glyph;
+}
 
 struct FontTexture {
     loaded: bool;
@@ -437,6 +482,18 @@ struct FontTexture {
     texture: Texture;
     descriptor_set: DescriptorSet;
     glyphs: Array<Glyph>;
+    fallback_glyph: Glyph;
+    unicode_glyphs: Array<UnicodeGlyphEntry>;
+    unicode_glyph_count: u32;
+    pending_updates: Array<TextureRegionUpdate>;
+    pending_pixel_buffer: u8*;
+    pending_pixel_length: u64;
+    pending_pixel_capacity: u64;
+    atlas_width: u32;
+    atlas_height: u32;
+    atlas_cursor_x: u32;
+    atlas_cursor_y: u32;
+    atlas_shelf_height: u32;
     // High level glpyh data in pixel count
     pixel_height: u32;
     pixel_max_bearing_y: u32;
@@ -457,9 +514,9 @@ struct Glyph {
     quad_dimensions: Vector2;
     quad_adjust: Vector2;
     // Measurements for addressing the texture
-    x_offset: u32;
     bottom_left_texture_coord: Vector2;
     top_right_texture_coord: Vector2;
+    is_combining: bool;
 }
 
 struct GlobalFontConfig {
@@ -488,6 +545,32 @@ global_font_config: GlobalFontConfig;
 
 library: FT_Library*;
 
+struct FallbackFont {
+    name: string;
+    handle: FT_Face*;
+    file_data: u8*;
+    attempted_load: bool;
+}
+
+fallback_font_names: Array<string> = [
+    "NotoSansMono",
+    "NotoSansSymbols2",
+    "NotoSansMath",
+    "NotoSansSymbols",
+    "NotoSansEthiopic",
+    "NotoSansThai",
+    "NotoSansGeorgian",
+    "NotoSansRunic",
+    "NotoSansArmenian",
+    "NotoSansHebrew",
+    "NotoSansJP",
+    "NotoSansSC",
+    "NotoSansKR",
+    "NotoEmoji"
+]
+
+fallback_fonts: Array<FallbackFont>;
+
 draw_line_background(FontTexture* font_texture, float x, float y, float max_x, u32 rendered_line_count) {
     current_line_quad: QuadInstanceData = {
         color = appearance.current_line_color;
@@ -506,33 +589,123 @@ draw_line_background(FontTexture* font_texture, float x, float y, float max_x, u
 
 u32 render_line(RenderLineState* state, BufferLine* line, u32 line_start, FontTexture* font_texture, float x_start, float x, float y, float max_x, u32 line_number, u32 max_chars_per_line, u32 lines_available, int cursor, bool render_cursor, int visual_start, int visual_end, int max_line_chars = -1) {
     line_count: u32;
-    text: string = { length = clamp(line.length, 0, line_buffer_length); data = line.data.data; }
 
     if state.syntax != null || state.next_escape_code != null || state.current_escape_code != null {
         line_count, x, y = render_line_with_cursor_and_state(font_texture, state, line, line_start, x_start, x, y, line_number, cursor, render_cursor, max_x, max_chars_per_line, lines_available, visual_start, visual_end, max_line_chars);
     }
     else {
-        line_count, x, y = render_line_with_cursor(font_texture, text, line_start, x_start, x, y, cursor, render_cursor, max_x, lines_available, visual_start, visual_end, max_line_chars = max_line_chars, flags = line.flags);
-
-        if line.child {
-            child := line.child;
-            index := text.length;
-            while child {
-                text = { length = child.length; data = child.data.data; }
-                line_count, x, y = render_line_with_cursor(font_texture, text, line_start, x_start, x, y, cursor, render_cursor, max_x, lines_available, visual_start, visual_end, line_count, index, max_line_chars, line.flags);
-
-                index += child.length;
-                child = child.next;
-            }
-        }
+        line_count, x, y = render_buffer_line_with_cursor(font_texture, line, line_start, x_start, x, y, cursor, render_cursor, max_x, max_chars_per_line, lines_available, visual_start, visual_end, max_line_chars);
     }
 
     return line_count;
 }
 
+u32, float, float render_buffer_line_with_cursor(FontTexture* font_texture, BufferLine* line, u32 line_start, float x_start, float x, float y, int cursor, bool render_cursor, float max_x, u32 max_chars_per_line, u32 lines_available, int visual_start = -1, int visual_end = -1, int max_line_chars = -1) {
+    quad_data: Array<QuadInstanceData>;
+    allocation_length := clamp(line.length, 0, lines_available * max_chars_per_line);
+    if allocation_length > line_stack_allocation_max {
+        quad_data.data = temp_allocate(size_of(QuadInstanceData) * allocation_length);
+        quad_data.length = allocation_length;
+    }
+    else {
+        quad_data_storage: Array<QuadInstanceData>[allocation_length];
+        quad_data = quad_data_storage;
+    }
+
+    line_count: u32 = 1;
+    length := 0;
+    text_color := appearance.font_color;
+
+    if line.flags == BufferLineFlags.Thinking {
+        text_color = appearance.syntax_colors[cast(u8, SyntaxColor.Purple)];
+    }
+    else if line.flags == BufferLineFlags.Message {
+        text_color = appearance.syntax_colors[cast(u8, SyntaxColor.Yellow)];
+    }
+
+    line_char_cursor := init_line_char_cursor(line);
+    byte_index: u64 = 0;
+    char_index: u32 = 0;
+
+    while byte_index < line.length {
+        if max_line_chars != -1 && char_index >= max_line_chars {
+            break;
+        }
+
+        codepoint, byte_length := decode_utf8(&line_char_cursor, line, byte_index);
+        combining := is_combining_mark(codepoint);
+
+        if !combining && x + font_texture.quad_advance > max_x {
+            if line_count >= lines_available
+                break;
+
+            x = x_start;
+            y -= font_texture.line_height;
+            line_count++;
+        }
+
+        glyph_x := x;
+        if combining && x > x_start {
+            glyph_x = x - font_texture.quad_advance;
+        }
+
+        font_color := text_color;
+        if cursor >= 0 && cursor >= byte_index && cursor < byte_index + byte_length && render_cursor {
+            font_color = appearance.cursor_font_color;
+            draw_cursor(glyph_x, y, appearance.cursor_color);
+        }
+        else if visual_start >= 0 && byte_index >= visual_start && byte_index <= visual_end && char_index >= line_start {
+            font_color = appearance.visual_font_color;
+            if !combining {
+                draw_cursor(x, y, appearance.font_color);
+            }
+        }
+
+        if char_index >= line_start {
+            glyph := get_glyph(font_texture, codepoint);
+            if glyph.quad_dimensions.x > 0 && glyph.quad_dimensions.y > 0 && length < allocation_length {
+                x_pos := glyph_x + glyph.quad_adjust.x;
+                y_pos := y - glyph.quad_adjust.y;
+
+                quad_data[length++] = {
+                    color = font_color;
+                    position = { x = x_pos; y = y_pos; z = 0.0; }
+                    flags = QuadFlags.SingleChannel;
+                    width = glyph.quad_dimensions.x;
+                    height = glyph.quad_dimensions.y;
+                    bottom_left_texture_coord = glyph.bottom_left_texture_coord;
+                    top_right_texture_coord = glyph.top_right_texture_coord;
+                }
+            }
+
+            if !combining {
+                x += font_texture.quad_advance;
+            }
+        }
+
+        byte_index += byte_length;
+        if !combining {
+            char_index++;
+        }
+    }
+
+    if cursor == line.length && render_cursor {
+        if x + font_texture.quad_advance > max_x && line_count < lines_available {
+            x = x_start;
+            y -= font_texture.line_height;
+            line_count++;
+        }
+        draw_cursor(x, y, appearance.cursor_color);
+    }
+
+    if length > 0
+        draw_quad(quad_data.data, length, &font_texture.descriptor_set);
+
+    return line_count, x, y;
+}
+
 u32, float, float render_line_with_cursor(FontTexture* font_texture, string text, u32 line_start, float x_start, float x, float y, int cursor, bool render_cursor, float max_x, u32 lines_available, int visual_start = -1, int visual_end = -1, u32 line_count = 1, u32 index = 0, int max_line_chars = -1, BufferLineFlags flags = BufferLineFlags.None) {
     // Create the glyphs for the text string
-    glyphs := font_texture.glyphs;
     quad_data: Array<QuadInstanceData>[text.length];
     length := 0;
     text_color := appearance.font_color;
@@ -544,12 +717,17 @@ u32, float, float render_line_with_cursor(FontTexture* font_texture, string text
         text_color = appearance.syntax_colors[cast(u8, SyntaxColor.Yellow)];
     }
 
-    each i in text.length {
-        if max_line_chars != -1 && index >= max_line_chars {
+    byte_index: u64 = 0;
+    char_index: u32 = 0;
+    while byte_index < text.length {
+        if max_line_chars != -1 && char_index >= max_line_chars {
             break;
         }
 
-        if x + font_texture.quad_advance > max_x {
+        codepoint, byte_length := decode_utf8(text, byte_index);
+        combining := is_combining_mark(codepoint);
+
+        if !combining && x + font_texture.quad_advance > max_x {
             if line_count >= lines_available
                 break;
 
@@ -558,40 +736,50 @@ u32, float, float render_line_with_cursor(FontTexture* font_texture, string text
             line_count++;
         }
 
+        glyph_x := x;
+        if combining && x > x_start {
+            glyph_x = x - font_texture.quad_advance;
+        }
+
         font_color := text_color;
-        if index == cursor && render_cursor {
+        if cursor >= 0 && cursor >= index && cursor < index + byte_length && render_cursor {
             font_color = appearance.cursor_font_color;
-            draw_cursor(x, y, appearance.cursor_color);
+            draw_cursor(glyph_x, y, appearance.cursor_color);
         }
-        else if index >= visual_start && index <= visual_end && index >= line_start {
+        else if visual_start >= 0 && index >= visual_start && index <= visual_end && char_index >= line_start {
             font_color = appearance.visual_font_color;
-            draw_cursor(x, y, appearance.font_color);
+            if !combining {
+                draw_cursor(x, y, appearance.font_color);
+            }
         }
 
-        if index >= line_start {
-            char := text[i];
-            if char < glyphs.length {
-                glyph := glyphs[char];
-                if glyph.quad_dimensions.x > 0 && glyph.quad_dimensions.y > 0 {
-                    x_pos := x + glyph.quad_adjust.x;
-                    y_pos := y - glyph.quad_adjust.y;
+        if char_index >= line_start {
+            glyph := get_glyph(font_texture, codepoint);
+            if glyph.quad_dimensions.x > 0 && glyph.quad_dimensions.y > 0 {
+                x_pos := glyph_x + glyph.quad_adjust.x;
+                y_pos := y - glyph.quad_adjust.y;
 
-                    quad_data[length++] = {
-                        color = font_color;
-                        position = { x = x_pos; y = y_pos; z = 0.0; }
-                        flags = QuadFlags.SingleChannel;
-                        width = glyph.quad_dimensions.x;
-                        height = glyph.quad_dimensions.y;
-                        bottom_left_texture_coord = glyph.bottom_left_texture_coord;
-                        top_right_texture_coord = glyph.top_right_texture_coord;
-                    }
+                quad_data[length++] = {
+                    color = font_color;
+                    position = { x = x_pos; y = y_pos; z = 0.0; }
+                    flags = QuadFlags.SingleChannel;
+                    width = glyph.quad_dimensions.x;
+                    height = glyph.quad_dimensions.y;
+                    bottom_left_texture_coord = glyph.bottom_left_texture_coord;
+                    top_right_texture_coord = glyph.top_right_texture_coord;
                 }
             }
 
-            x += font_texture.quad_advance;
+            if !combining {
+                x += font_texture.quad_advance;
+            }
         }
 
-        index++;
+        byte_index += byte_length;
+        index += byte_length;
+        if !combining {
+            char_index++;
+        }
     }
 
     if cursor == index && render_cursor {
@@ -612,9 +800,8 @@ u32, float, float render_line_with_cursor(FontTexture* font_texture, string text
 
 u32, float, float render_line_with_cursor_and_state(FontTexture* font_texture, RenderLineState* state, BufferLine* line, u32 line_start, float x_start, float x, float y, u32 line_number, int cursor, bool render_cursor, float max_x, u32 max_chars_per_line, u32 lines_available, int visual_start, int visual_end, int max_line_chars) {
     // Create the glyphs for the text string
-    glyphs := font_texture.glyphs;
     quad_data: Array<QuadInstanceData>;
-    allocation_length := clamp(line.length - line_start, 0, lines_available * max_chars_per_line);
+    allocation_length := clamp(line.length, 0, lines_available * max_chars_per_line);
     // Use a temp allocation for lines longer that 3.5k, otherwise push onto the stack
     if allocation_length > line_stack_allocation_max {
         quad_data.data = temp_allocate(size_of(QuadInstanceData) * allocation_length);
@@ -651,17 +838,22 @@ u32, float, float render_line_with_cursor_and_state(FontTexture* font_texture, R
         }
     }
 
-    each i in line.length {
-        if state.next_escape_code != null && state.next_escape_code.line == line_number && state.next_escape_code.column == i {
+    byte_index: u64 = 0;
+    char_index: u32 = 0;
+    while byte_index < line.length {
+        while state.next_escape_code != null && state.next_escape_code.line == line_number && state.next_escape_code.column <= byte_index {
             change_current_escape_code(state);
         }
 
-        if max_line_chars != -1 && i >= max_line_chars && !max_quads_exceeded {
+        if max_line_chars != -1 && char_index >= max_line_chars && !max_quads_exceeded {
             quads_to_draw = length;
             max_quads_exceeded = true;
         }
 
-        if !max_quads_exceeded && x + font_texture.quad_advance > max_x {
+        codepoint, byte_length := decode_utf8(&line_char_cursor, line, byte_index);
+        combining := is_combining_mark(codepoint);
+
+        if !combining && !max_quads_exceeded && x + font_texture.quad_advance > max_x {
             if line_count >= lines_available
                 break;
 
@@ -670,59 +862,65 @@ u32, float, float render_line_with_cursor_and_state(FontTexture* font_texture, R
             line_count++;
         }
 
-        char := get_char_at(&line_char_cursor, line, i);
-        if char < glyphs.length {
-            glyph := glyphs[char];
+        glyph := get_glyph(font_texture, codepoint);
+        glyph_x := x;
+        if combining && x > x_start {
+            glyph_x = x - font_texture.quad_advance;
+        }
 
-            // Set the color of the text
-            font_color := appearance.font_color;
-            drawing_cursor := false;
-            if i == cursor && render_cursor {
-                font_color = appearance.cursor_font_color;
-                draw_cursor(x, y, appearance.cursor_color);
-                drawing_cursor = true;
-            }
-            else if i >= visual_start && i <= visual_end && i >= line_start {
-                font_color = appearance.visual_font_color;
+        // Set the color of the text
+        font_color := appearance.font_color;
+        drawing_cursor := false;
+        if cursor >= 0 && cursor >= byte_index && cursor < byte_index + byte_length && render_cursor {
+            font_color = appearance.cursor_font_color;
+            draw_cursor(glyph_x, y, appearance.cursor_color);
+            drawing_cursor = true;
+        }
+        else if visual_start >= 0 && byte_index >= visual_start && byte_index <= visual_end && char_index >= line_start {
+            font_color = appearance.visual_font_color;
+            if !combining {
                 draw_cursor(x, y, appearance.font_color);
-                drawing_cursor = true;
             }
-            else if state.current_escape_code {
-                if state.current_escape_code.foreground_color.w {
-                    font_color = state.current_escape_code.foreground_color;
-                }
-                if state.current_escape_code.background_color.w > 0.0 && i >= line_start {
-                    draw_cursor(x, y, state.current_escape_code.background_color);
-                }
+            drawing_cursor = true;
+        }
+        else if state.current_escape_code {
+            if state.current_escape_code.foreground_color.w {
+                font_color = state.current_escape_code.foreground_color;
             }
-            else if line_color_set {
-                font_color = line_color;
+            if state.current_escape_code.background_color.w > 0.0 && char_index >= line_start {
+                draw_cursor(x, y, state.current_escape_code.background_color);
             }
-            else if state.in_single_line_comment || state.in_multi_line_comment {
-                font_color = appearance.comment_color;
-            }
-            else if state.in_string || state.in_multi_line_string {
-                font_color = appearance.string_color;
-            }
-            else if state.in_char {
-                font_color = appearance.char_color;
-            }
+        }
+        else if line_color_set {
+            font_color = line_color;
+        }
+        else if state.in_single_line_comment || state.in_multi_line_comment {
+            font_color = appearance.comment_color;
+        }
+        else if state.in_string || state.in_multi_line_string {
+            font_color = appearance.string_color;
+        }
+        else if state.in_char {
+            font_color = appearance.char_color;
+        }
 
-            // Handle state
-            if state.syntax {
-                if reset_state_after > 0 {
-                    reset_state_after--;
-                    if reset_state_after == 0 {
-                        state.in_multi_line_string = false;
-                        state.in_multi_line_comment = false;
-                    }
+        // Handle state
+        if state.syntax {
+            if reset_state_after > 0 {
+                reset_state_after--;
+                if reset_state_after == 0 {
+                    state.in_multi_line_string = false;
+                    state.in_multi_line_comment = false;
                 }
-                else if skip {
-                    skip--;
-                }
-                else if !line_color_set {
+            }
+            else if skip {
+                skip--;
+            }
+            else if !line_color_set {
+                if codepoint < 128 {
+                    char := cast(u8, codepoint);
                     if is_whitespace(char) {
-                        if i >= line_start {
+                        if char_index >= line_start {
                             check_for_keyword(state, quad_data, length);
                         }
                         escaping = false;
@@ -732,7 +930,7 @@ u32, float, float render_line_with_cursor_and_state(FontTexture* font_texture, R
                             escaping = !escaping;
                         }
                         else {
-                            if !escaping && match_value_in_line(line, line_char_cursor, char, state.syntax.multi_line_string_boundary, i) {
+                            if !escaping && match_value_in_line(line, line_char_cursor, char, state.syntax.multi_line_string_boundary, byte_index) {
                                 reset_state_after = multi_line_string_boundary_length - 1;
                             }
                             escaping = false;
@@ -764,12 +962,12 @@ u32, float, float render_line_with_cursor_and_state(FontTexture* font_texture, R
                     }
                     else if !state.in_single_line_comment {
                         if state.in_multi_line_comment {
-                            if match_value_in_line(line, line_char_cursor, char, state.syntax.multi_line_comment_end, i) {
+                            if match_value_in_line(line, line_char_cursor, char, state.syntax.multi_line_comment_end, byte_index) {
                                 reset_state_after = multi_line_comment_end_length - 1;
                             }
                         }
-                        else if single_line_comment_length > 0 && match_value_in_line(line, line_char_cursor, char, state.syntax.single_line_comment, i) {
-                            if i >= line_start {
+                        else if single_line_comment_length > 0 && match_value_in_line(line, line_char_cursor, char, state.syntax.single_line_comment, byte_index) {
+                            if char_index >= line_start {
                                 check_for_keyword(state, quad_data, length);
                             }
                             state.in_single_line_comment = true;
@@ -777,8 +975,8 @@ u32, float, float render_line_with_cursor_and_state(FontTexture* font_texture, R
                                 font_color = appearance.comment_color;
                             }
                         }
-                        else if multi_line_comment_start_length > 0 && match_value_in_line(line, line_char_cursor, char, state.syntax.multi_line_comment_start, i) {
-                            if i >= line_start {
+                        else if multi_line_comment_start_length > 0 && match_value_in_line(line, line_char_cursor, char, state.syntax.multi_line_comment_start, byte_index) {
+                            if char_index >= line_start {
                                 check_for_keyword(state, quad_data, length);
                             }
                             state.in_multi_line_comment = true;
@@ -787,8 +985,8 @@ u32, float, float render_line_with_cursor_and_state(FontTexture* font_texture, R
                                 font_color = appearance.comment_color;
                             }
                         }
-                        else if multi_line_string_boundary_length > 0 && match_value_in_line(line, line_char_cursor, char, state.syntax.multi_line_string_boundary, i) {
-                            if i >= line_start {
+                        else if multi_line_string_boundary_length > 0 && match_value_in_line(line, line_char_cursor, char, state.syntax.multi_line_string_boundary, byte_index) {
+                            if char_index >= line_start {
                                 check_for_keyword(state, quad_data, length);
                             }
                             state.in_multi_line_string = true;
@@ -798,7 +996,7 @@ u32, float, float render_line_with_cursor_and_state(FontTexture* font_texture, R
                             }
                         }
                         else if state.syntax != null && state.syntax.string_boundary > 0 && char == state.syntax.string_boundary {
-                            if i >= line_start {
+                            if char_index >= line_start {
                                 check_for_keyword(state, quad_data, length);
                             }
                             state.in_string = true;
@@ -808,7 +1006,7 @@ u32, float, float render_line_with_cursor_and_state(FontTexture* font_texture, R
 
                         }
                         else if state.syntax != null && state.syntax.char_boundary > 0 && char == state.syntax.char_boundary {
-                            if i >= line_start {
+                            if char_index >= line_start {
                                 check_for_keyword(state, quad_data, length);
                             }
                             state.in_char = true;
@@ -823,33 +1021,46 @@ u32, float, float render_line_with_cursor_and_state(FontTexture* font_texture, R
                             }
                             state.current_word_cursor++;
                         }
-                        else if i >= line_start {
+                        else if char_index >= line_start {
                             check_for_keyword(state, quad_data, length);
                         }
 
                         escaping = false;
                     }
                 }
-            }
-
-            if glyph.quad_dimensions.x > 0 && glyph.quad_dimensions.y > 0 && i >= line_start && length < allocation_length {
-                x_pos := x + glyph.quad_adjust.x;
-                y_pos := y - glyph.quad_adjust.y;
-
-                quad_data[length++] = {
-                    color = font_color;
-                    position = { x = x_pos; y = y_pos; z = 0.0; }
-                    flags = QuadFlags.SingleChannel;
-                    width = glyph.quad_dimensions.x;
-                    height = glyph.quad_dimensions.y;
-                    bottom_left_texture_coord = glyph.bottom_left_texture_coord;
-                    top_right_texture_coord = glyph.top_right_texture_coord;
+                else {
+                    if !state.in_single_line_comment && !state.in_multi_line_comment && !state.in_string && !state.in_multi_line_string && !state.in_char {
+                        if char_index >= line_start {
+                            check_for_keyword(state, quad_data, length);
+                        }
+                    }
+                    escaping = false;
                 }
             }
         }
 
-        if i >= line_start {
+        if glyph.quad_dimensions.x > 0 && glyph.quad_dimensions.y > 0 && char_index >= line_start && length < allocation_length {
+            x_pos := glyph_x + glyph.quad_adjust.x;
+            y_pos := y - glyph.quad_adjust.y;
+
+            quad_data[length++] = {
+                color = font_color;
+                position = { x = x_pos; y = y_pos; z = 0.0; }
+                flags = QuadFlags.SingleChannel;
+                width = glyph.quad_dimensions.x;
+                height = glyph.quad_dimensions.y;
+                bottom_left_texture_coord = glyph.bottom_left_texture_coord;
+                top_right_texture_coord = glyph.top_right_texture_coord;
+            }
+        }
+
+        if char_index >= line_start && !combining {
             x += font_texture.quad_advance;
+        }
+
+        byte_index += byte_length;
+        if !combining {
+            char_index++;
         }
     }
 
@@ -1028,6 +1239,37 @@ FontTexture* load_font_texture(u32 size) {
     return null;
 }
 
+init_fallback_fonts() {
+    array_resize(&fallback_fonts, fallback_font_names.length, allocate, reallocate);
+    each i in fallback_font_names.length {
+        fallback_fonts[i] = {
+            name = fallback_font_names[i];
+        }
+    }
+}
+
+deinit_fallback_fonts() {
+    semaphore_wait(&font.handle_mutex);
+    each i in fallback_fonts.length {
+        fallback := &fallback_fonts[i];
+        if fallback.handle {
+            FT_Done_Face(fallback.handle);
+            fallback.handle = null;
+        }
+        if fallback.file_data {
+            free_allocation(fallback.file_data);
+            fallback.file_data = null;
+        }
+        fallback.attempted_load = false;
+    }
+    if fallback_fonts.data {
+        free_allocation(fallback_fonts.data);
+        fallback_fonts.data = null;
+        fallback_fonts.length = 0;
+    }
+    semaphore_release(&font.handle_mutex);
+}
+
 load_font(string name) {
     font_path := temp_string(get_program_directory(), "/fonts/", name, ".ttf");
     success, font_file := read_file(font_path, allocate);
@@ -1041,6 +1283,9 @@ load_font(string name) {
         log("Error creating font face '%', code '%'\n", name, error);
         exit_program(1);
     }
+
+    font.name = copy_string(name);
+    font.file_data = font_file.data;
 
     char_index, max_character: u32;
     character := FT_Get_First_Char(font.handle, &char_index);
@@ -1060,6 +1305,14 @@ deinit_font() {
         FT_Done_Face(font.handle);
         font.handle = null;
     }
+    if font.file_data {
+        free_allocation(font.file_data);
+        font.file_data = null;
+    }
+    if font.name.data {
+        free_allocation(font.name.data);
+        font.name = empty_string;
+    }
 
     texture := font.font_texture_start;
     font.font_texture_start = null;
@@ -1070,10 +1323,378 @@ deinit_font() {
             destroy_descriptor_set(texture.descriptor_set);
         }
         free_allocation(texture.glyphs.data);
+        if texture.unicode_glyphs.data {
+            free_allocation(texture.unicode_glyphs.data);
+        }
+        if texture.pending_updates.data {
+            free_allocation(texture.pending_updates.data);
+        }
+        if texture.pending_pixel_buffer {
+            free_allocation(texture.pending_pixel_buffer);
+        }
         free_allocation(texture);
         texture = next;
     }
     semaphore_release(&font.handle_mutex);
+}
+
+FONT_ATLAS_SIZE: u32 = 2048; #const
+GLYPH_PADDING: u32 = 2; #const
+INITIAL_UNICODE_GLYPH_CAPACITY: u32 = 256; #const
+
+bool, u32, u32 allocate_atlas_region(FontTexture* texture, u32 width, u32 height) {
+    if width == 0 || height == 0 return true, 0, 0;
+
+    if texture.atlas_cursor_x + width + GLYPH_PADDING > texture.atlas_width {
+        texture.atlas_cursor_x = 0;
+        texture.atlas_cursor_y += texture.atlas_shelf_height + GLYPH_PADDING;
+        texture.atlas_shelf_height = 0;
+    }
+
+    if texture.atlas_cursor_y + height + GLYPH_PADDING > texture.atlas_height {
+        return false, 0, 0;
+    }
+
+    x := texture.atlas_cursor_x;
+    y := texture.atlas_cursor_y;
+    texture.atlas_cursor_x += width + GLYPH_PADDING;
+    if height > texture.atlas_shelf_height {
+        texture.atlas_shelf_height = height;
+    }
+
+    return true, x, y;
+}
+
+u32 hash_codepoint(u32 codepoint) #inline {
+    hash := codepoint * 2654435761;
+    return hash ^ (hash >> 16);
+}
+
+init_unicode_glyph_table(FontTexture* texture, u32 capacity) {
+    array_resize(&texture.unicode_glyphs, capacity, allocate, reallocate);
+    empty_entry: UnicodeGlyphEntry;
+    each i in texture.unicode_glyphs.length {
+        texture.unicode_glyphs[i] = empty_entry;
+    }
+    texture.unicode_glyph_count = 0;
+}
+
+bool, Glyph lookup_unicode_glyph(FontTexture* texture, u32 codepoint) {
+    capacity := cast(u32, texture.unicode_glyphs.length);
+    if capacity == 0 return false, texture.fallback_glyph;
+
+    mask := capacity - 1;
+    slot := hash_codepoint(codepoint) & mask;
+    each _ in capacity {
+        entry := texture.unicode_glyphs[slot];
+        if !entry.occupied {
+            return false, texture.fallback_glyph;
+        }
+        if entry.codepoint == codepoint {
+            return true, entry.glyph;
+        }
+        slot = (slot + 1) & mask;
+    }
+
+    return false, texture.fallback_glyph;
+}
+
+insert_unicode_glyph(FontTexture* texture, u32 codepoint, Glyph glyph) {
+    capacity := cast(u32, texture.unicode_glyphs.length);
+    if (texture.unicode_glyph_count + 1) * 10 >= capacity * 7 {
+        new_capacity := capacity * 2;
+        if new_capacity == 0 new_capacity = INITIAL_UNICODE_GLYPH_CAPACITY;
+
+        new_table: Array<UnicodeGlyphEntry>;
+        array_resize(&new_table, new_capacity, allocate, reallocate);
+        empty_entry: UnicodeGlyphEntry;
+        each i in new_table.length {
+            new_table[i] = empty_entry;
+        }
+
+        new_mask := new_capacity - 1;
+        each entry in texture.unicode_glyphs {
+            if entry.occupied {
+                slot := hash_codepoint(entry.codepoint) & new_mask;
+                while new_table[slot].occupied {
+                    slot = (slot + 1) & new_mask;
+                }
+                new_table[slot] = entry;
+            }
+        }
+
+        if texture.unicode_glyphs.data {
+            free_allocation(texture.unicode_glyphs.data);
+        }
+        texture.unicode_glyphs = new_table;
+        capacity = new_capacity;
+    }
+
+    mask := capacity - 1;
+    slot := hash_codepoint(codepoint) & mask;
+    while texture.unicode_glyphs[slot].occupied {
+        if texture.unicode_glyphs[slot].codepoint == codepoint {
+            texture.unicode_glyphs[slot].glyph = glyph;
+            return;
+        }
+        slot = (slot + 1) & mask;
+    }
+
+    texture.unicode_glyphs[slot] = {
+        codepoint = codepoint;
+        occupied = true;
+        glyph = glyph;
+    }
+    texture.unicode_glyph_count++;
+}
+
+Glyph get_glyph(FontTexture* font_texture, u32 codepoint) {
+    if codepoint < font_texture.glyphs.length {
+        return font_texture.glyphs[codepoint];
+    }
+
+    found, glyph := lookup_unicode_glyph(font_texture, codepoint);
+    if found return glyph;
+
+    return load_unicode_glyph(font_texture, codepoint);
+}
+
+FT_Face*, u32 find_glyph_face(u32 codepoint) {
+    if font.handle != null {
+        char_index := FT_Get_Char_Index(font.handle, codepoint);
+        if char_index != 0 {
+            return font.handle, char_index;
+        }
+    }
+
+    each i in fallback_fonts.length {
+        fallback := &fallback_fonts[i];
+        if compare_strings(fallback.name, font.name) == 0 {
+            continue;
+        }
+
+        if !fallback.attempted_load {
+            fallback.attempted_load = true;
+            font_path := temp_string(get_program_directory(), "/fonts/fallback/", fallback.name, ".ttf");
+            success, font_file := read_file(font_path, allocate);
+            if success {
+                error := FT_New_Memory_Face(library, font_file.data, font_file.length, 0, &fallback.handle);
+                if error {
+                    log("Error creating fallback font face '%', code '%'\n", fallback.name, error);
+                    free_allocation(font_file.data);
+                    fallback.handle = null;
+                }
+                else {
+                    fallback.file_data = font_file.data;
+                }
+            }
+        }
+
+        if fallback.handle != null {
+            char_index := FT_Get_Char_Index(fallback.handle, codepoint);
+            if char_index != 0 {
+                return fallback.handle, char_index;
+            }
+        }
+    }
+
+    return null, 0;
+}
+
+Glyph load_unicode_glyph(FontTexture* font_texture, u32 codepoint) {
+    semaphore_wait(&font.handle_mutex);
+    defer semaphore_release(&font.handle_mutex);
+
+    face, char_index := find_glyph_face(codepoint);
+    if face == null || char_index == 0 {
+        insert_unicode_glyph(font_texture, codepoint, font_texture.fallback_glyph);
+        return font_texture.fallback_glyph;
+    }
+
+    char_height := font_texture.size * 3;
+    FT_Set_Pixel_Sizes(face, 0, char_height);
+
+    if FT_Load_Glyph(face, char_index, FT_LoadFlags.FT_LOAD_RENDER) != 0 {
+        insert_unicode_glyph(font_texture, codepoint, font_texture.fallback_glyph);
+        return font_texture.fallback_glyph;
+    }
+
+    combining := is_combining_mark(codepoint);
+    is_fallback := face != font.handle;
+    glyph_slot := *face.glyph;
+    advance := cast(u32, glyph_slot.advance.x >> 6);
+    bitmap := glyph_slot.bitmap;
+
+    scale: float = 1.0;
+    if is_fallback {
+        if !combining && advance > font_texture.pixel_advance + 1 {
+            width_scale := cast(float, font_texture.pixel_advance) / cast(float, advance);
+            if width_scale < scale scale = width_scale;
+        }
+        if bitmap.width > font_texture.pixel_advance + 2 {
+            bitmap_scale := cast(float, font_texture.pixel_advance) / cast(float, bitmap.width);
+            if bitmap_scale < scale scale = bitmap_scale;
+        }
+        if bitmap.rows > font_texture.pixel_height {
+            height_scale := cast(float, font_texture.pixel_height) / cast(float, bitmap.rows);
+            if height_scale < scale scale = height_scale;
+        }
+    }
+
+    if scale < 1.0 {
+        scaled_height := cast(u32, cast(float, char_height) * scale);
+        if scaled_height < 1 scaled_height = 1;
+        FT_Set_Pixel_Sizes(face, 0, scaled_height);
+        if FT_Load_Glyph(face, char_index, FT_LoadFlags.FT_LOAD_RENDER) != 0 {
+            insert_unicode_glyph(font_texture, codepoint, font_texture.fallback_glyph);
+            return font_texture.fallback_glyph;
+        }
+        glyph_slot = *face.glyph;
+        bitmap = glyph_slot.bitmap;
+    }
+
+    if bitmap.width == 0 || bitmap.rows == 0 {
+        empty_glyph: Glyph = { is_combining = combining; }
+        insert_unicode_glyph(font_texture, codepoint, empty_glyph);
+        return empty_glyph;
+    }
+
+    allocated, atlas_x, atlas_y := allocate_atlas_region(font_texture, bitmap.width, bitmap.rows);
+    if !allocated {
+        insert_unicode_glyph(font_texture, codepoint, font_texture.fallback_glyph);
+        return font_texture.fallback_glyph;
+    }
+
+    pixel_byte_count := cast(u64, bitmap.width) * cast(u64, bitmap.rows);
+    buffer_offset := font_texture.pending_pixel_length;
+    required_capacity := buffer_offset + pixel_byte_count;
+    if required_capacity > font_texture.pending_pixel_capacity {
+        new_capacity := font_texture.pending_pixel_capacity * 2;
+        if new_capacity < 4096 new_capacity = 4096;
+        while new_capacity < required_capacity {
+            new_capacity *= 2;
+        }
+        if font_texture.pending_pixel_buffer {
+            font_texture.pending_pixel_buffer = reallocate(font_texture.pending_pixel_buffer, font_texture.pending_pixel_capacity, new_capacity);
+        }
+        else {
+            font_texture.pending_pixel_buffer = allocate(new_capacity);
+        }
+        font_texture.pending_pixel_capacity = new_capacity;
+    }
+
+    destination := font_texture.pending_pixel_buffer + buffer_offset;
+    if bitmap.pitch == cast(s32, bitmap.width) {
+        memory_copy(destination, bitmap.buffer, pixel_byte_count);
+    }
+    else {
+        stride := bitmap.pitch;
+        if stride < 0 stride = -stride;
+        each row in bitmap.rows {
+            memory_copy(destination + row * bitmap.width, bitmap.buffer + row * cast(u32, stride), bitmap.width);
+        }
+    }
+    font_texture.pending_pixel_length = required_capacity;
+
+    region_update: TextureRegionUpdate = {
+        x = cast(int, atlas_x);
+        y = cast(int, atlas_y);
+        width = cast(int, bitmap.width);
+        height = cast(int, bitmap.rows);
+        buffer_offset = buffer_offset;
+    }
+    array_insert(&font_texture.pending_updates, region_update, allocate, reallocate);
+
+    pixel_width := cast(float, bitmap.width);
+    pixel_height := cast(float, bitmap.rows);
+    bearing_x := cast(float, glyph_slot.bitmap_left);
+    bearing_y := cast(float, glyph_slot.bitmap_top);
+
+    max_cell_width := cast(float, font_texture.pixel_advance);
+    if scale < 1.0 {
+        max_cell_height := cast(float, font_texture.pixel_height);
+        post_scale: float = 1.0;
+        if pixel_width > max_cell_width {
+            width_scale := max_cell_width / pixel_width;
+            if width_scale < post_scale post_scale = width_scale;
+        }
+        if pixel_height > max_cell_height {
+            height_scale := max_cell_height / pixel_height;
+            if height_scale < post_scale post_scale = height_scale;
+        }
+        if post_scale < 1.0 {
+            pixel_width *= post_scale;
+            pixel_height *= post_scale;
+            bearing_y *= post_scale;
+        }
+        bearing_x = (max_cell_width - pixel_width) / 2.0;
+    }
+    else if combining {
+        bearing_x = (max_cell_width - pixel_width) / 2.0;
+    }
+
+    glyph: Glyph = {
+        pixel_dimensions = { x = pixel_width; y = pixel_height; }
+        pixel_bearing = { x = bearing_x; y = bearing_y; }
+        bottom_left_texture_coord = {
+            x = cast(float, atlas_x) / font_texture.atlas_width;
+            y = cast(float, atlas_y) / font_texture.atlas_height;
+        }
+        top_right_texture_coord = {
+            x = cast(float, atlas_x + bitmap.width) / font_texture.atlas_width;
+            y = cast(float, atlas_y + bitmap.rows) / font_texture.atlas_height;
+        }
+        is_combining = combining;
+    }
+    adjust_glyph_to_window(&glyph);
+
+    insert_unicode_glyph(font_texture, codepoint, glyph);
+    return glyph;
+}
+
+create_fallback_box_glyph(FontTexture* texture, u8* image_buffer, u32 max_glyph_height) {
+    box_width: u32 = 4;
+    if texture.pixel_advance > 6 {
+        box_width = texture.pixel_advance - 4;
+    }
+    else if texture.pixel_advance > 2 {
+        box_width = texture.pixel_advance - 2;
+    }
+
+    box_height := clamp(texture.pixel_max_bearing_y, 4, max_glyph_height);
+    border: u32 = clamp(texture.size / 8, 1, 3);
+
+    allocated, atlas_x, atlas_y := allocate_atlas_region(texture, box_width, box_height);
+    if !allocated return;
+
+    each row in box_height {
+        row_offset := (atlas_y + row) * texture.atlas_width + atlas_x;
+        is_horizontal_border := row < border || row >= box_height - border;
+        each col in box_width {
+            if is_horizontal_border || col < border || col >= box_width - border {
+                image_buffer[row_offset + col] = 0xFF;
+            }
+        }
+    }
+
+    bearing_x := 0.0;
+    if texture.pixel_advance > box_width {
+        bearing_x = cast(float, texture.pixel_advance - box_width) / 2.0;
+    }
+
+    texture.fallback_glyph = {
+        pixel_dimensions = { x = cast(float, box_width); y = cast(float, box_height); }
+        pixel_bearing = { x = bearing_x; y = cast(float, box_height); }
+        bottom_left_texture_coord = {
+            x = cast(float, atlas_x) / texture.atlas_width;
+            y = cast(float, atlas_y) / texture.atlas_height;
+        }
+        top_right_texture_coord = {
+            x = cast(float, atlas_x + box_width) / texture.atlas_width;
+            y = cast(float, atlas_y + box_height) / texture.atlas_height;
+        }
+    }
+    adjust_glyph_to_window(&texture.fallback_glyph);
 }
 
 load_font_texture_job(int index, JobData data) {
@@ -1086,12 +1707,15 @@ load_font_texture_job(int index, JobData data) {
     texture: FontTexture* = data.pointer;
     size := texture.size;
 
-    // Load the data for each glyph
-    texture_width, texture_height, char_index: u32;
+    // Load the data for each ASCII glyph
+    max_glyph_height, char_index: u32;
     array_resize(&texture.glyphs, font.char_count, allocate, reallocate);
+    empty_glyph: Glyph;
+    each i in texture.glyphs.length {
+        texture.glyphs[i] = empty_glyph;
+    }
 
     char_height := size * 3;
-
     FT_Set_Pixel_Sizes(font_handle, 0, char_height);
 
     character := FT_Get_First_Char(font_handle, &char_index);
@@ -1099,16 +1723,8 @@ load_font_texture_job(int index, JobData data) {
         FT_Load_Glyph(font_handle, char_index, FT_LoadFlags.FT_LOAD_RENDER);
 
         glyph_slot := *font_handle.glyph;
-        glyph: Glyph = {
-            pixel_dimensions = { x = cast(float, glyph_slot.bitmap.width); y = cast(float, glyph_slot.bitmap.rows); }
-            pixel_bearing = { x = cast(float, glyph_slot.bitmap_left); y = cast(float, glyph_slot.bitmap_top); }
-            x_offset = texture_width;
-        }
-        adjust_glyph_to_window(&glyph);
-
-        texture_width += glyph_slot.bitmap.width + 2;
-        if texture_height < glyph_slot.bitmap.rows
-            texture_height = glyph_slot.bitmap.rows;
+        if max_glyph_height < glyph_slot.bitmap.rows
+            max_glyph_height = glyph_slot.bitmap.rows;
 
         if glyph_slot.bitmap_top > 0 && texture.pixel_max_bearing_y < glyph_slot.bitmap_top
             texture.pixel_max_bearing_y = glyph_slot.bitmap_top;
@@ -1117,43 +1733,70 @@ load_font_texture_job(int index, JobData data) {
         if advance > 0 && texture.pixel_advance < advance
             texture.pixel_advance = advance;
 
-        texture.glyphs[character] = glyph;
         character = FT_Get_Next_Char(font_handle, character, &char_index);
     }
 
-    texture.pixel_height = texture_height + 5;
+    texture.pixel_height = max_glyph_height + 5;
+    texture.atlas_width = FONT_ATLAS_SIZE;
+    texture.atlas_height = FONT_ATLAS_SIZE;
+    texture.atlas_cursor_x = 0;
+    texture.atlas_cursor_y = 0;
+    texture.atlas_shelf_height = 0;
 
     adjust_texture_to_window(texture);
 
-    // Create the buffer for the texture
-    image_buffer := allocate(texture_width * texture_height);
+    // Create the 2D atlas buffer
+    atlas_buffer_size := cast(u64, texture.atlas_width) * cast(u64, texture.atlas_height);
+    image_buffer: u8* = allocate(atlas_buffer_size);
     defer free_allocation(image_buffer);
+    each i in atlas_buffer_size {
+        image_buffer[i] = 0;
+    }
 
-    character = FT_Get_First_Char(font.handle, &char_index);
+    create_fallback_box_glyph(texture, image_buffer, max_glyph_height);
+
+    character = FT_Get_First_Char(font_handle, &char_index);
     while char_index != 0 && character < 128 {
         FT_Load_Glyph(font_handle, char_index, FT_LoadFlags.FT_LOAD_RENDER);
 
-        glyph_bitmap := font_handle.glyph.bitmap;
-        glyph := texture.glyphs[character];
+        glyph_slot := *font_handle.glyph;
+        glyph_bitmap := glyph_slot.bitmap;
 
-        each i in glyph_bitmap.rows {
-            offset := cast(u32, glyph.x_offset) + i * texture_width;
-            memory_copy(image_buffer + offset, glyph_bitmap.buffer + i * glyph_bitmap.width, glyph_bitmap.width);
+        glyph: Glyph = {
+            pixel_dimensions = { x = cast(float, glyph_bitmap.width); y = cast(float, glyph_bitmap.rows); }
+            pixel_bearing = { x = cast(float, glyph_slot.bitmap_left); y = cast(float, glyph_slot.bitmap_top); }
         }
 
-        // Adjust glyph dimensions
-        texture.glyphs[character] = {
-            bottom_left_texture_coord = { x = 1.0 * glyph.x_offset / texture_width; y = 0.0; }
-            top_right_texture_coord = {
-                x = (glyph.pixel_dimensions.x + glyph.x_offset) / texture_width;
-                y = glyph.pixel_dimensions.y / texture_height;
+        if glyph_bitmap.width > 0 && glyph_bitmap.rows > 0 {
+            allocated, atlas_x, atlas_y := allocate_atlas_region(texture, glyph_bitmap.width, glyph_bitmap.rows);
+            if allocated {
+                stride := glyph_bitmap.pitch;
+                if stride < 0 stride = -stride;
+                each row in glyph_bitmap.rows {
+                    offset := (atlas_y + row) * texture.atlas_width + atlas_x;
+                    memory_copy(image_buffer + offset, glyph_bitmap.buffer + row * cast(u32, stride), glyph_bitmap.width);
+                }
+
+                glyph.bottom_left_texture_coord = {
+                    x = cast(float, atlas_x) / texture.atlas_width;
+                    y = cast(float, atlas_y) / texture.atlas_height;
+                }
+                glyph.top_right_texture_coord = {
+                    x = cast(float, atlas_x + glyph_bitmap.width) / texture.atlas_width;
+                    y = cast(float, atlas_y + glyph_bitmap.rows) / texture.atlas_height;
+                }
             }
         }
+
+        adjust_glyph_to_window(&glyph);
+        texture.glyphs[character] = glyph;
 
         character = FT_Get_Next_Char(font_handle, character, &char_index);
     }
 
-    texture.texture = create_texture(image_buffer, texture_width, texture_height, 1, index, 1);
+    init_unicode_glyph_table(texture, INITIAL_UNICODE_GLYPH_CAPACITY);
+
+    texture.texture = create_texture(image_buffer, cast(int, texture.atlas_width), cast(int, texture.atlas_height), 1, index, 1);
     texture.descriptor_set = create_quad_descriptor_set(texture.texture);
     texture.loaded = true;
 

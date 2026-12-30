@@ -261,7 +261,12 @@ draw_buffer_window(Workspace* workspace, BufferWindow* window, float x, bool sel
                         }
                     }
 
-                    line_cursor = cursor;
+                    if cursor >= 0 {
+                        line_cursor = utf8_column_at_byte(line, cast(u32, cursor));
+                    }
+                    else {
+                        line_cursor = 0;
+                    }
                 }
 
                 if line_number >= visual_start_line && line_number <= visual_end_line {
