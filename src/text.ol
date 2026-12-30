@@ -312,7 +312,7 @@ evaluate_line_without_rendering(RenderLineState* state, BufferLine* line, u32 li
     reset_render_line_state(state);
 }
 
-u32 render_line(RenderLineState* state, BufferLine* line, float x, float y, u32 line_number, u32 digits, u32 max_chars_per_line, int cursor, bool render_cursor, float max_x, u32 lines_available, int visual_start, int visual_end, bool has_breakpoint, bool debug_line) {
+u32 render_line(RenderLineState* state, BufferLine* line, float x, float y, u32 line_number, u32 digits, u32 max_chars_per_line, int cursor, bool render_cursor, float max_x, u32 lines_available, int visual_start, int visual_end, bool has_breakpoint, bool debug_line, bool draw_cursor_line_background = true) {
     // Load the font and texture
     font_texture := load_font_texture(settings.font_size);
     if font_texture == null return 0;
@@ -343,7 +343,9 @@ u32 render_line(RenderLineState* state, BufferLine* line, float x, float y, u32 
             rendered_line_count = clamp(rendered_line_count, 1, lines_available);
         }
 
-        draw_line_background(font_texture, x, y, max_x, rendered_line_count);
+        if draw_cursor_line_background {
+            draw_line_background(font_texture, x, y, max_x, rendered_line_count);
+        }
     }
 
     // Draw the breakpoint
@@ -370,35 +372,37 @@ u32 render_line(RenderLineState* state, BufferLine* line, float x, float y, u32 
 
     // Create the glyphs for the line number
     {
-        line_number_quads: Array<QuadInstanceData>[digits];
-        length := 0;
-        digit_index := digits - 1;
-        line_number_value := line_number;
-        while line_number_value > 0 {
-            digit := line_number_value % 10;
+        if line_number > 0 {
+            line_number_quads: Array<QuadInstanceData>[digits];
+            length := 0;
+            digit_index := digits - 1;
+            line_number_value := line_number;
+            while line_number_value > 0 {
+                digit := line_number_value % 10;
 
-            glyph := glyphs[digit + '0'];
-            x_pos := x + digit_index * font_texture.quad_advance + glyph.quad_adjust.x;
-            y_pos := y - glyph.quad_adjust.y;
+                glyph := glyphs[digit + '0'];
+                x_pos := x + digit_index * font_texture.quad_advance + glyph.quad_adjust.x;
+                y_pos := y - glyph.quad_adjust.y;
 
-            line_number_quads[length++] = {
-                color = appearance.line_number_color;
-                position = { x = x_pos; y = y_pos; z = 0.0; }
-                flags = QuadFlags.SingleChannel;
-                width = glyph.quad_dimensions.x;
-                height = glyph.quad_dimensions.y;
-                bottom_left_texture_coord = glyph.bottom_left_texture_coord;
-                top_right_texture_coord = glyph.top_right_texture_coord;
+                line_number_quads[length++] = {
+                    color = appearance.line_number_color;
+                    position = { x = x_pos; y = y_pos; z = 0.0; }
+                    flags = QuadFlags.SingleChannel;
+                    width = glyph.quad_dimensions.x;
+                    height = glyph.quad_dimensions.y;
+                    bottom_left_texture_coord = glyph.bottom_left_texture_coord;
+                    top_right_texture_coord = glyph.top_right_texture_coord;
+                }
+
+                digit_index--;
+                line_number_value /= 10;
             }
 
-            digit_index--;
-            line_number_value /= 10;
+            draw_quad(line_number_quads.data, length, &font_texture.descriptor_set);
         }
 
         x_start += (digits + 1) * font_texture.quad_advance;
         x = x_start;
-
-        draw_quad(line_number_quads.data, length, &font_texture.descriptor_set);
     }
 
     return render_line(state, line, line_start, font_texture, x_start, x, y, max_x, line_number, max_chars_per_line, lines_available, cursor, render_cursor, visual_start, visual_end);
@@ -424,6 +428,14 @@ draw_line_background(float x, float y, float max_x, u32 rendered_line_count = 1)
     if font_texture == null return;
 
     draw_line_background(font_texture, x, y, max_x, rendered_line_count);
+}
+
+draw_line_background_colored(float x, float y, float max_x, Vector4 color, u32 rendered_line_count = 1, float z = 0.25) {
+    // Load the font and texture
+    font_texture := load_font_texture(settings.font_size);
+    if font_texture == null return;
+
+    draw_line_background(font_texture, x, y, max_x, rendered_line_count, color, z);
 }
 
 render_line_with_cursor(string text, float x, float y, int cursor, float max_x, u32 lines_available = 1, bool render_cursor = true) {
@@ -572,13 +584,17 @@ fallback_font_names: Array<string> = [
 fallback_fonts: Array<FallbackFont>;
 
 draw_line_background(FontTexture* font_texture, float x, float y, float max_x, u32 rendered_line_count) {
+    draw_line_background(font_texture, x, y, max_x, rendered_line_count, appearance.current_line_color, 0.2);
+}
+
+draw_line_background(FontTexture* font_texture, float x, float y, float max_x, u32 rendered_line_count, Vector4 color, float z) {
     current_line_quad: QuadInstanceData = {
-        color = appearance.current_line_color;
+        color = color;
         flags = QuadFlags.Solid;
         position = {
             x = (max_x + x) / 2;
             y = y - font_texture.max_line_bearing_y / 3 + font_texture.line_height * (1 - rendered_line_count / 2.0);
-            z = 0.2;
+            z = z;
         }
         width = max_x - x;
         height = rendered_line_count * font_texture.line_height;

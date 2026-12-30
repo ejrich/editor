@@ -47,8 +47,15 @@ string, bool save_current_buffer() {
 
 [command, cb, close]
 string, bool close_buffer_command() {
+    if close_diff_view() return empty_string, false;
+
     close_current_buffer();
     return empty_string, false;
+}
+
+[command, diff]
+string, bool open_diff_command() {
+    return open_diff_for_current_buffer();
 }
 
 [command, wa]
@@ -200,6 +207,8 @@ string, bool open_keybinds_buffer() {
 
 [command, hex]
 string, bool toggle_hex_view() {
+    if is_diff_view_displayed() return empty_string, false;
+
     edit_mode = EditMode.Normal;
     workspace := get_workspace();
 
@@ -373,6 +382,16 @@ exit_command_mode() {
 
 show_current_search_result() {
     command_prompt_buffer.result = CommandResult.SearchResult;
+}
+
+set_command_result(string result_string, bool free_result_string) {
+    if command_prompt_buffer.free_result_string && command_prompt_buffer.result_string.data != null {
+        free_allocation(command_prompt_buffer.result_string.data);
+    }
+
+    command_prompt_buffer.result = CommandResult.Success;
+    command_prompt_buffer.result_string = result_string;
+    command_prompt_buffer.free_result_string = free_result_string;
 }
 
 draw_command(bool draw_cursor = true) {

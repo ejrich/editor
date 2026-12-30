@@ -271,6 +271,8 @@ search(ModCode mod) {
 normal_mode(ModCode mod) {
     if exit_list_mode() return;
 
+    if edit_mode == EditMode.Normal && close_diff_view() return;
+
     if edit_mode == EditMode.Insert || edit_mode == EditMode.BlockInsert {
         end_insert_mode();
     }
@@ -900,4 +902,14 @@ cycle_agent_mode(ModCode mod) {
         case AgentMode.Suggest;
             workspace.agent_data.mode = AgentMode.Implement;
     }
+}
+
+[keybind]
+diff_next_hunk(ModCode mod) {
+    move_to_diff_hunk(true);
+}
+
+[keybind]
+diff_previous_hunk(ModCode mod) {
+    move_to_diff_hunk(false);
 }

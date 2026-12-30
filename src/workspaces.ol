@@ -18,6 +18,7 @@ struct Workspace {
     command_keybinds: Array<CommandKeybind>;
     sub_directories: Array<Directory*>;
     agent_data: AgentData;
+    diff_data: DiffData;
 }
 
 init_workspaces() {
@@ -38,6 +39,7 @@ init_workspaces() {
         create_semaphore(&workspace.debugger_data.send_mutex, initial_value = 1);
         create_semaphore(&workspace.debugger_data.data_mutex, initial_value = 1);
         create_semaphore(&workspace.agent_data.request_mutex, initial_value = 1);
+        create_semaphore(&workspace.diff_data.mutex, initial_value = 1);
     }
 
     init_workspace(&workspaces[current_workspace]);
@@ -178,6 +180,7 @@ CloseWorkspaceResult close_current_workspace(bool change_to_next_active, bool fo
 
     close_editor_window(&workspace.left_window, true);
     close_editor_window(&workspace.right_window, false);
+    free_diff_data(workspace);
 
     close_local_settings(workspace);
 

@@ -64,3 +64,5 @@ open_agent=Control+Shift+A
 cancel_agent=Control+C
 toggle_thinking=Control+P
 cycle_agent_mode=Shift+Tab
+diff_next_hunk=CloseBracket
+diff_previous_hunk=OpenBracket

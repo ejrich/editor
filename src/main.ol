@@ -6,6 +6,7 @@
 #import "control.ol"
 #import "commands.ol"
 #import "debugger.ol"
+#import "diff.ol"
 #import "events.ol"
 #import "exceptions.ol"
 #import "graphics.ol"
@@ -81,7 +82,9 @@ main() {
             draw_workspaces();
 
             if !draw_list() {
-                draw_buffers();
+                if !draw_diff_view() {
+                    draw_buffers();
+                }
             }
 
             draw_performance_stats(average_frame_time, frequency);

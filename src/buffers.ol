@@ -406,6 +406,7 @@ draw_buffer_window(Workspace* workspace, BufferWindow* window, float x, bool sel
 // Opening buffers with files
 BufferWindow* open_file_buffer(string path, bool allocate_path, bool reload = false) {
     workspace := get_workspace();
+    close_diff_view(workspace);
     buffer := get_or_open_file_buffer(workspace, path, path, allocate_path, reload);
     if buffer == null return null;
 
@@ -585,6 +586,10 @@ BufferWindow* open_buffer_window(Workspace* workspace, Buffer* buffer) {
 
 switch_or_focus_buffer(SelectedWindow window) {
     workspace := get_workspace();
+    if workspace.diff_data.displayed {
+        switch_diff_window(window);
+        return;
+    }
 
     if window != workspace.current_window {
         switch_to_buffer(window);
@@ -603,6 +608,10 @@ switch_or_focus_buffer(SelectedWindow window) {
 
 switch_to_buffer(SelectedWindow window) {
     workspace := get_workspace();
+    if workspace.diff_data.displayed {
+        switch_diff_window(window);
+        return;
+    }
 
     defer {
         reset_key_command();
@@ -718,6 +727,10 @@ set_current_location(Buffer* buffer, u32 line, u32 cursor) {
 
 close_window(bool save) {
     workspace := get_workspace();
+    if workspace.diff_data.displayed {
+        close_diff_view(workspace);
+        return;
+    }
 
     editor_window, other_window: EditorWindow*;
     switch workspace.current_window {
@@ -3281,6 +3294,10 @@ scroll_to_position(ScrollTo scroll_position, BufferWindow* buffer_window, Buffer
 
 resize_buffers() {
     workspace := get_workspace();
+    if workspace.diff_data.displayed {
+        adjust_start_line(get_active_diff_window(workspace));
+        return;
+    }
     if workspace.left_window.displayed
         adjust_start_line(workspace.left_window.buffer_window);
     if workspace.right_window.displayed
@@ -5152,6 +5169,9 @@ enum SelectedWindow {
 
 BufferWindow* get_current_window() {
     workspace := get_workspace();
+    if workspace.diff_data.displayed {
+        return get_active_diff_window(workspace);
+    }
 
     editor_window: EditorWindow*;
     switch workspace.current_window {
@@ -6396,6 +6416,10 @@ u32 calculate_max_chars_per_line(BufferWindow* window, u32 digits) {
 }
 
 u32 calculate_max_chars_per_line(BufferWindow* window, Workspace* workspace, u32 digits) {
+    if workspace.diff_data.displayed {
+        return global_font_config.max_chars_per_line - digits - 1;
+    }
+
     if window == get_debugger_window(workspace) {
         return global_font_config.max_chars_per_line - digits - 1;
     }
@@ -6414,6 +6438,10 @@ u32, u32 determine_max_lines_and_scroll_offset(BufferWindow* buffer_window) {
 }
 
 u32, u32 determine_max_lines_and_scroll_offset(BufferWindow* buffer_window, Workspace* workspace) {
+    if workspace.diff_data.displayed {
+        return global_font_config.max_lines_without_bottom_window, settings.scroll_offset;
+    }
+
     debugger_window := get_debugger_window(workspace);
     run_window := get_run_window(workspace);
     terminal_window := get_terminal_window(workspace);

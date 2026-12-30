@@ -111,6 +111,30 @@ source_control_commit(string message) {
     }
 }
 
+bool, string build_source_control_diff_command(Workspace* workspace, string file, bool unified = false) #inline {
+    if workspace == null || string_is_empty(file) {
+        return false, empty_string;
+    }
+
+    switch workspace.local_settings.source_control {
+        case SourceControl.Git; {
+            return true, temp_string("git --no-pager diff HEAD -- \"", file, "\"");
+        }
+        case SourceControl.Perforce; {
+            set_perforce_client(workspace);
+            if unified {
+                return true, temp_string("p4 diff -du \"", file, "\"");
+            }
+            return true, temp_string("p4 diff \"", file, "\"");
+        }
+        case SourceControl.Svn; {
+            return true, temp_string("svn diff \"", file, "\"");
+        }
+    }
+
+    return false, empty_string;
+}
+
 #private
 
 loading_status: bool;
@@ -311,21 +335,9 @@ load_diff(int thread, JobData data) {
     if string_is_empty(file) return;
     defer free_allocation(file.data);
 
-    command: string;
     workspace := get_workspace();
-    switch workspace.local_settings.source_control {
-        case SourceControl.Git; {
-            command = temp_string("git --no-pager diff HEAD -- ", file);
-        }
-        case SourceControl.Perforce; {
-            set_perforce_client();
-            command = temp_string("p4 diff ", file);
-        }
-        case SourceControl.Svn; {
-            command = temp_string("svn diff ", file);
-        }
-        default; return;
-    }
+    has_command, command := build_source_control_diff_command(workspace, file, false);
+    if !has_command return;
 
     diff_buffer := run_command_and_save_to_buffer(command);
     diff_buffer.syntax = get_syntax_for_extension("diff");
@@ -509,8 +521,10 @@ GitStatus char_to_git_status(u8 char, bool first = false) {
 }
 
 // Perforce specific functions
-set_perforce_client() {
-    workspace := get_workspace();
+set_perforce_client(Workspace* workspace = null) {
+    if workspace == null {
+        workspace = get_workspace();
+    }
     command := temp_string("p4 set P4CLIENT=", workspace.local_settings.perforce_client_name);
     run_command_silent(command);
 }
