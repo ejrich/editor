@@ -1282,6 +1282,9 @@ FontTexture* load_font_texture(u32 size) {
     if font.font_texture_start == null {
         new_font_texture := new<FontTexture>();
         new_font_texture.size = size;
+        new_font_texture.glyphs.data = null;
+        new_font_texture.unicode_glyphs.data = null;
+        new_font_texture.pending_updates.data = null;
 
         if compare_exchange(&font.font_texture_start, new_font_texture, null) == null {
             data: JobData;
@@ -1305,6 +1308,9 @@ FontTexture* load_font_texture(u32 size) {
         if font_texture.next == null {
             new_font_texture := new<FontTexture>();
             new_font_texture.size = size;
+            new_font_texture.glyphs.data = null;
+            new_font_texture.unicode_glyphs.data = null;
+            new_font_texture.pending_updates.data = null;
 
             if compare_exchange(&font_texture.next, new_font_texture, null) == null {
                 data: JobData;
@@ -1325,9 +1331,13 @@ FontTexture* load_font_texture(u32 size) {
 init_fallback_fonts() {
     array_resize(&fallback_fonts, fallback_font_names.length, allocate, reallocate);
     each i in fallback_font_names.length {
-        fallback_fonts[i] = {
+        fallback: FallbackFont = {
             name = fallback_font_names[i];
+            handle = null;
+            file_data = null;
+            attempted_load = false;
         }
+        fallback_fonts[i] = fallback;
     }
 }
 
@@ -1405,11 +1415,13 @@ deinit_font() {
             destroy_texture(texture.texture);
             destroy_descriptor_set(texture.descriptor_set);
         }
-        free_allocation(texture.glyphs.data);
-        if texture.unicode_glyphs.data {
+        if texture.glyphs.length > 0 && texture.glyphs.data != null {
+            free_allocation(texture.glyphs.data);
+        }
+        if texture.unicode_glyphs.length > 0 && texture.unicode_glyphs.data != null {
             free_allocation(texture.unicode_glyphs.data);
         }
-        if texture.pending_updates.data {
+        if texture.pending_updates.length > 0 && texture.pending_updates.data != null {
             free_allocation(texture.pending_updates.data);
         }
         if texture.pending_pixel_buffer {

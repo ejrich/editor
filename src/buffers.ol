@@ -1486,12 +1486,16 @@ paste_over_selected(u32 paste_count) {
             begin_change(buffer, start_line, end_line, buffer_window.cursor, buffer_window.line);
 
             delete_selected(false);
+            line := get_buffer_line(buffer, buffer_window.line);
+            paste_before := clipboard.mode != ClipboardMode.Lines;
             if clipboard.mode == ClipboardMode.Lines {
-                line := get_buffer_line(buffer, buffer_window.line);
                 add_new_line(buffer_window, buffer, line, false, true);
                 buffer_window.line--;
             }
-            paste_clipboard(buffer_window, buffer, clipboard.mode != ClipboardMode.Lines, false, paste_count, true, 1);
+            else if line != null && buffer_window.cursor >= line.length {
+                paste_before = false;
+            }
+            paste_clipboard(buffer_window, buffer, paste_before, false, paste_count, true, 1);
         }
         case EditMode.VisualBlock; {
             if clipboard.mode == ClipboardMode.Normal && clipboard.value_lines == 1 {
@@ -1522,8 +1526,13 @@ paste_over_selected(u32 paste_count) {
                 begin_change(buffer, start_line, end_line, buffer_window.cursor, buffer_window.line);
                 delete_selected(false);
                 buffer_window.line = start_line;
+                line := get_buffer_line(buffer, buffer_window.line);
+                paste_before := clipboard.mode != ClipboardMode.Lines;
+                if paste_before && line != null && buffer_window.cursor >= line.length {
+                    paste_before = false;
+                }
 
-                paste_clipboard(buffer_window, buffer, clipboard.mode != ClipboardMode.Lines, false, paste_count, true, end_line - start_line);
+                paste_clipboard(buffer_window, buffer, paste_before, false, paste_count, true, end_line - start_line);
             }
         }
     }
@@ -3351,7 +3360,14 @@ move_line(bool up, bool with_wrap, u32 line_changes, bool move_to_first = false)
             current_column = utf8_column_at_byte(line, clamp_normal_cursor(line, buffer_window.cursor));
         }
 
-        column := current_column % max_chars;
+        if !buffer_window.has_desired_column ||
+           buffer_window.line != buffer_window.desired_column_line ||
+           buffer_window.cursor != buffer_window.desired_column_cursor {
+            buffer_window.desired_column = current_column % max_chars;
+            buffer_window.has_desired_column = true;
+        }
+
+        column := buffer_window.desired_column % max_chars;
 
         if up {
             while line_changes > 0 {
@@ -3362,7 +3378,11 @@ move_line(bool up, bool with_wrap, u32 line_changes, bool move_to_first = false)
 
                     line = line.previous;
                     line_char_count = utf8_char_count(line);
-                    current_column = line_char_count / max_chars * max_chars + column;
+                    last_row_start: u32 = 0;
+                    if line_char_count > 0 {
+                        last_row_start = ((line_char_count - 1) / max_chars) * max_chars;
+                    }
+                    current_column = last_row_start + column;
                     buffer_window.line--;
                 }
                 else {
@@ -3374,7 +3394,7 @@ move_line(bool up, bool with_wrap, u32 line_changes, bool move_to_first = false)
         }
         else {
             while line_changes > 0 {
-                if line_char_count <= max_chars || current_column + max_chars > line_char_count {
+                if line_char_count <= max_chars || current_column + max_chars >= line_char_count {
                     if line.next == null {
                         break;
                     }
@@ -3396,25 +3416,41 @@ move_line(bool up, bool with_wrap, u32 line_changes, bool move_to_first = false)
             buffer_window.cursor = 0;
         }
         else if current_column >= line_char_count {
-            buffer_window.cursor = utf8_prev_char(line, cast(u32, line.length));
+            if edit_mode != EditMode.Normal {
+                buffer_window.cursor = cast(u32, line.length);
+            }
+            else {
+                buffer_window.cursor = utf8_prev_char(line, cast(u32, line.length));
+            }
         }
         else {
             buffer_window.cursor = utf8_byte_at_column(line, current_column);
         }
+
+        buffer_window.desired_column_line = buffer_window.line;
+        buffer_window.desired_column_cursor = buffer_window.cursor;
     }
     else {
         old_line := get_buffer_line(buffer, buffer_window.line);
-        old_column: u32 = 0;
-        if old_line != null && old_line.length > 0 {
-            clamped_cursor := buffer_window.cursor;
-            if edit_mode == EditMode.Normal {
-                clamped_cursor = clamp_normal_cursor(old_line, clamped_cursor);
+        if !buffer_window.has_desired_column ||
+           buffer_window.line != buffer_window.desired_column_line ||
+           buffer_window.cursor != buffer_window.desired_column_cursor {
+            old_column: u32 = 0;
+            if old_line != null && old_line.length > 0 {
+                clamped_cursor := buffer_window.cursor;
+                if edit_mode == EditMode.Normal {
+                    clamped_cursor = clamp_normal_cursor(old_line, clamped_cursor);
+                }
+                else if clamped_cursor > old_line.length {
+                    clamped_cursor = cast(u32, old_line.length);
+                }
+                old_column = utf8_column_at_byte(old_line, clamped_cursor);
             }
-            else if clamped_cursor > old_line.length {
-                clamped_cursor = cast(u32, old_line.length);
-            }
-            old_column = utf8_column_at_byte(old_line, clamped_cursor);
+            buffer_window.desired_column = old_column;
+            buffer_window.has_desired_column = true;
         }
+
+        target_column := buffer_window.desired_column;
 
         if buffer != &workspace.agent_data.buffer || workspace.agent_data.display_thinking {
             if up {
@@ -3458,7 +3494,7 @@ move_line(bool up, bool with_wrap, u32 line_changes, bool move_to_first = false)
             if new_char_count == 0 {
                 buffer_window.cursor = 0;
             }
-            else if old_column >= new_char_count {
+            else if target_column >= new_char_count {
                 if edit_mode != EditMode.Normal {
                     buffer_window.cursor = cast(u32, new_line.length);
                 }
@@ -3467,8 +3503,11 @@ move_line(bool up, bool with_wrap, u32 line_changes, bool move_to_first = false)
                 }
             }
             else {
-                buffer_window.cursor = utf8_byte_at_column(new_line, old_column);
+                buffer_window.cursor = utf8_byte_at_column(new_line, target_column);
             }
+
+            buffer_window.desired_column_line = buffer_window.line;
+            buffer_window.desired_column_cursor = buffer_window.cursor;
         }
     }
 
@@ -3489,6 +3528,7 @@ move_line(bool up, bool with_wrap, u32 line_changes, bool move_to_first = false)
             }
 
             buffer_window.cursor = cursor;
+            buffer_window.has_desired_column = false;
         }
     }
 }
@@ -3506,6 +3546,8 @@ move_cursor(bool left, u32 cursor_changes) {
         move_hex_view_cursor(buffer_window, buffer, line, left, cursor_changes);
         return;
     }
+
+    buffer_window.has_desired_column = false;
 
     if line.length == 0 {
         return;
@@ -5083,6 +5125,10 @@ struct BufferWindow {
     line: u32;
     start_line: u32;
     start_byte: u32;
+    desired_column: u32;
+    desired_column_line: u32;
+    desired_column_cursor: u32;
+    has_desired_column: bool;
     buffer: Buffer*;
     is_static_window: bool;
     previous: BufferWindow*;
