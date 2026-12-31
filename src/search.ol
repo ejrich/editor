@@ -245,59 +245,75 @@ search_file_for_text(Workspace* workspace, Array<SearchResult>* results, string 
     skip_until_next_line := false;
     found_match := false;
 
+    query_has_newline := simd_find_byte(query.data, cast(u64, query.length), '\n') >= 0;
+
     if existing_buffer {
         lock_buffer_read(existing_buffer);
         if !existing_buffer.closed {
             line := existing_buffer.lines;
             while results.length < max && line != null {
-                line_cursor := init_line_char_cursor(line);
-                each i in line.length {
-                    if results.length >= max break;
-
-                    char := get_char_at(&line_cursor, line, i);
-                    if char == query[0] {
-                        current_line := line;
-                        match_cursor := line_cursor;
-                        match := true;
-                        query_index := 1;
-                        line_index := i + 1;
-                        while query_index < query.length {
-                            query_char := query[query_index];
-
-                            if line_index >= current_line.length {
-                                if query_char == '\n' && current_line.next != null {
-                                    current_line = current_line.next;
-                                    match_cursor = init_line_char_cursor(current_line);
-                                    line_index = 0;
-                                    query_index++;
-                                }
-                                else {
-                                    match = false;
-                                    break;
-                                }
-                            }
-                            else {
-                                test_char := get_char_at(&match_cursor, current_line, line_index);
-                                if test_char != query_char {
-                                    match = false;
-                                    break;
-                                }
-                                else {
-                                    query_index++;
-                                    line_index++;
-                                }
-                            }
+                if !query_has_newline && line.child == null {
+                    found_offset := simd_find_substring(line.data.data, cast(u64, line.length), query.data, cast(u64, query.length));
+                    if found_offset >= 0 {
+                        result: SearchResult = {
+                            file = copy_string(relative_path);
+                            line = line_number;
+                            column = cast(int, found_offset) + 1;
                         }
 
-                        if match && query_index == query.length {
-                            result: SearchResult = {
-                                file = copy_string(relative_path);
-                                line = line_number;
-                                column = i + 1;
+                        array_insert(results, result, allocate, reallocate);
+                    }
+                }
+                else {
+                    line_cursor := init_line_char_cursor(line);
+                    each i in line.length {
+                        if results.length >= max break;
+
+                        char := get_char_at(&line_cursor, line, i);
+                        if char == query[0] {
+                            current_line := line;
+                            match_cursor := line_cursor;
+                            match := true;
+                            query_index := 1;
+                            line_index := i + 1;
+                            while query_index < query.length {
+                                query_char := query[query_index];
+
+                                if line_index >= current_line.length {
+                                    if query_char == '\n' && current_line.next != null {
+                                        current_line = current_line.next;
+                                        match_cursor = init_line_char_cursor(current_line);
+                                        line_index = 0;
+                                        query_index++;
+                                    }
+                                    else {
+                                        match = false;
+                                        break;
+                                    }
+                                }
+                                else {
+                                    test_char := get_char_at(&match_cursor, current_line, line_index);
+                                    if test_char != query_char {
+                                        match = false;
+                                        break;
+                                    }
+                                    else {
+                                        query_index++;
+                                        line_index++;
+                                    }
+                                }
                             }
 
-                            array_insert(results, result, allocate, reallocate);
-                            break;
+                            if match && query_index == query.length {
+                                result: SearchResult = {
+                                    file = copy_string(relative_path);
+                                    line = line_number;
+                                    column = i + 1;
+                                }
+
+                                array_insert(results, result, allocate, reallocate);
+                                break;
+                            }
                         }
                     }
                 }
@@ -324,60 +340,74 @@ search_file_for_text(Workspace* workspace, Array<SearchResult>* results, string 
 
     defer free_allocation(file.data);
 
-    each i in file.length {
-        if results.length >= max break;
+    file_length := cast(u64, file.length);
+    query_length := cast(u64, query.length);
+    first_char := query[0];
+    counted_until: u64 = 0;
+    index: u64 = 0;
 
-        char := file[i];
-        if skip_until_next_line {
-            if char == '\n' {
-                line_number++;
-                column = 1;
-                skip_until_next_line = false;
-            }
+    while index < file_length && results.length < max {
+        match_index: u64;
+        if !query_has_newline {
+            found_offset := simd_find_substring(file.data + index, file_length - index, query.data, query_length);
+            if found_offset < 0 break;
+            match_index = index + cast(u64, found_offset);
         }
         else {
-            if char == query[0] {
-                if file.length - i >= query.length {
-                    match := true;
-                    query_index := 1;
-                    file_index := i + 1;
-                    while query_index < query.length && file_index < file.length {
-                        test_char := file[file_index];
-                        query_char := query[query_index];
-                        if test_char == '\r' {
-                            file_index++;
-                        }
-                        else if test_char != query_char {
-                            match = false;
-                            break;
-                        }
-                        else {
-                            query_index++;
-                            file_index++;
-                        }
-                    }
+            found_offset := simd_find_byte(file.data + index, file_length - index, first_char);
+            if found_offset < 0 break;
+            match_index = index + cast(u64, found_offset);
 
-                    if match && query_index == query.length {
-                        result: SearchResult = {
-                            file = copy_string(relative_path);
-                            line = line_number;
-                            column = column;
-                        }
+            if file_length - match_index < query_length break;
 
-                        array_insert(results, result, allocate, reallocate);
-                        skip_until_next_line = true;
-                    }
+            match := true;
+            query_index: u64 = 1;
+            file_index := match_index + 1;
+            while query_index < query_length && file_index < file_length {
+                test_char := file[file_index];
+                query_char := query[query_index];
+                if test_char == '\r' {
+                    file_index++;
+                }
+                else if test_char != query_char {
+                    match = false;
+                    break;
+                }
+                else {
+                    query_index++;
+                    file_index++;
                 }
             }
 
-            if char == '\n' {
-                line_number++;
-                column = 1;
-            }
-            else {
-                column++;
+            if !match || query_index != query_length {
+                index = match_index + 1;
+                continue;
             }
         }
+
+        line_number += cast(int, simd_count_byte(file.data + counted_until, match_index - counted_until, '\n'));
+        counted_until = match_index;
+
+        previous_newline := simd_find_byte_reverse(file.data, match_index, '\n');
+        line_start: u64 = 0;
+        if previous_newline >= 0 {
+            line_start = cast(u64, previous_newline) + 1;
+        }
+
+        result: SearchResult = {
+            file = copy_string(relative_path);
+            line = line_number;
+            column = cast(int, match_index - line_start + 1);
+        }
+
+        array_insert(results, result, allocate, reallocate);
+
+        next_newline := simd_find_byte(file.data + match_index, file_length - match_index, '\n');
+        if next_newline < 0 break;
+
+        index = match_index + cast(u64, next_newline) + 1;
+        line_number++;
+        counted_until = index;
     }
 }
 
@@ -630,22 +660,7 @@ bool file_path_contains_lower(string file, Directory* directory, string lower_fi
     file_path := get_full_path(file, directory);
     if lower_filter.length > file_path.length return false;
 
-    first := lower_filter[0];
-    limit := file_path.length - lower_filter.length + 1;
-    each i in limit {
-        if to_lowercase(file_path[i]) == first {
-            matched := true;
-            each j in 1..lower_filter.length - 1 {
-                if to_lowercase(file_path[i + j]) != lower_filter[j] {
-                    matched = false;
-                    break;
-                }
-            }
-            if matched return true;
-        }
-    }
-
-    return false;
+    return simd_find_substring_case_insensitive(file_path.data, cast(u64, file_path.length), lower_filter.data, cast(u64, lower_filter.length)) >= 0;
 }
 
 draw_file_entry(ListEntry entry, float x, float y, u32 max_chars_per_line) {
@@ -1044,13 +1059,7 @@ bool is_file_binary(File file) {
     success, read := read_file_into_buffer(file, &binary_file_buffer, binary_file_buffer_size);
     if !success return true;
 
-    each i in read {
-        if binary_file_buffer[i] == 0 {
-            return true;
-        }
-    }
-
-    return false;
+    return simd_contains_zero_byte(&binary_file_buffer[0], cast(u64, read));
 }
 
 search_file(string file_name, Directory* parent_directory) {
@@ -1100,20 +1109,34 @@ search_file_job(int thread, JobData data) {
     defer if local_matches_heap free_allocation(local_matches.data);
 
     first_char := search_filter[0];
-    filter_length := search_filter.length;
-    file_length := file.length;
-    max_line_chars := global_font_config.max_chars_per_line;
+    filter_length := cast(u64, search_filter.length);
+    file_length := cast(u64, file.length);
+    max_line_chars := cast(u64, global_font_config.max_chars_per_line);
+    filter_has_newline := simd_find_byte(search_filter.data, filter_length, '\n') >= 0;
 
-    line_number, column := 1;
-    i: u64 = 0;
-    while i < file_length {
+    line_number := 1;
+    counted_until: u64 = 0;
+    index: u64 = 0;
+
+    while index < file_length {
         if cancel_search || search_results.length >= max_search_results break;
 
-        char := file[i];
-        if char == first_char && file_length - i >= filter_length {
+        match_index: u64;
+        if !filter_has_newline {
+            found_offset := simd_find_substring(file.data + index, file_length - index, search_filter.data, filter_length);
+            if found_offset < 0 break;
+            match_index = index + cast(u64, found_offset);
+        }
+        else {
+            found_offset := simd_find_byte(file.data + index, file_length - index, first_char);
+            if found_offset < 0 break;
+            match_index = index + cast(u64, found_offset);
+
+            if file_length - match_index < filter_length break;
+
             match := true;
             filter_index: u64 = 1;
-            file_index := i + 1;
+            file_index := match_index + 1;
             while filter_index < filter_length && file_index < file_length {
                 test_char := file[file_index];
                 filter_char := search_filter[filter_index];
@@ -1130,61 +1153,60 @@ search_file_job(int thread, JobData data) {
                 }
             }
 
-            if match && filter_index == filter_length {
-                line_start := i - column + 1;
-                max_length := file_length - line_start;
-                if max_length > max_line_chars {
-                    max_length = max_line_chars;
-                }
-
-                line: string = { data = file.data + line_start; }
-                while line.length < max_length {
-                    if line[line.length] == '\n' {
-                        break;
-                    }
-                    line.length++;
-                }
-
-                if local_match_count == local_matches_capacity {
-                    new_capacity := local_matches_capacity * 2;
-                    new_data: LocalSearchMatch* = allocate(new_capacity * size_of(LocalSearchMatch));
-                    memory_copy(new_data, local_matches.data, local_match_count * size_of(LocalSearchMatch));
-                    if local_matches_heap free_allocation(local_matches.data);
-                    local_matches.data = new_data;
-                    local_matches.length = new_capacity;
-                    local_matches_capacity = new_capacity;
-                    local_matches_heap = true;
-                }
-
-                local_matches[local_match_count++] = {
-                    line_number = line_number;
-                    column = column;
-                    line = line;
-                }
-
-                if local_match_count >= max_search_results break;
-
-                // Skip to the end of the current line
-                while i < file_length && file[i] != '\n' {
-                    i++;
-                }
-                if i < file_length {
-                    line_number++;
-                    column = 1;
-                    i++;
-                }
+            if !match || filter_index != filter_length {
+                index = match_index + 1;
                 continue;
             }
         }
 
-        if char == '\n' {
-            line_number++;
-            column = 1;
+        line_number += cast(int, simd_count_byte(file.data + counted_until, match_index - counted_until, '\n'));
+        counted_until = match_index;
+
+        previous_newline := simd_find_byte_reverse(file.data, match_index, '\n');
+        line_start: u64 = 0;
+        if previous_newline >= 0 {
+            line_start = cast(u64, previous_newline) + 1;
         }
-        else {
-            column++;
+        column := cast(int, match_index - line_start + 1);
+
+        max_length := file_length - line_start;
+        if max_length > max_line_chars {
+            max_length = max_line_chars;
         }
-        i++;
+
+        snippet_newline := simd_find_byte(file.data + line_start, max_length, '\n');
+        line_length := max_length;
+        if snippet_newline >= 0 {
+            line_length = cast(u64, snippet_newline);
+        }
+        line: string = { length = cast(s64, line_length); data = file.data + line_start; }
+
+        if local_match_count == local_matches_capacity {
+            new_capacity := local_matches_capacity * 2;
+            new_data: LocalSearchMatch* = allocate(new_capacity * size_of(LocalSearchMatch));
+            memory_copy(new_data, local_matches.data, local_match_count * size_of(LocalSearchMatch));
+            if local_matches_heap free_allocation(local_matches.data);
+            local_matches.data = new_data;
+            local_matches.length = new_capacity;
+            local_matches_capacity = new_capacity;
+            local_matches_heap = true;
+        }
+
+        local_matches[local_match_count++] = {
+            line_number = line_number;
+            column = column;
+            line = line;
+        }
+
+        if local_match_count >= max_search_results break;
+
+        // Skip to the end of the current line
+        next_newline := simd_find_byte(file.data + match_index, file_length - match_index, '\n');
+        if next_newline < 0 break;
+
+        index = match_index + cast(u64, next_newline) + 1;
+        line_number++;
+        counted_until = index;
     }
 
     if local_match_count > 0 && !cancel_search {

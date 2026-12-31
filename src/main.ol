@@ -18,6 +18,7 @@
 #import "run.ol"
 #import "search.ol"
 #import "settings.ol"
+#import "simd.ol"
 #import "source_control.ol"
 #import "syntax.ol"
 #import "terminal.ol"
@@ -199,26 +200,16 @@ string copy_string(string value) {
 bool string_contains(string value, string sub_value, bool case_sensitive = true) {
     if sub_value.length == 0 return true;
     if sub_value.length > value.length return false;
-    if sub_value.length == value.length return value == sub_value;
-
-    each i in value.length - sub_value.length + 1 {
-        matched := true;
-        each j in sub_value.length {
-            a := value[i + j];
-            b := sub_value[j];
-
-            if a != b {
-                if case_sensitive || to_lowercase(a) != to_lowercase(b) {
-                    matched = false;
-                    break;
-                }
-            }
-        }
-
-        if matched return true;
+    if case_sensitive {
+        if sub_value.length == value.length return value == sub_value;
+        return simd_find_substring(value.data, cast(u64, value.length), sub_value.data, cast(u64, sub_value.length)) >= 0;
     }
 
-    return false;
+    lower_sub_buffer: Array<u8>[sub_value.length];
+    each i in sub_value.length {
+        lower_sub_buffer[i] = to_lowercase(sub_value[i]);
+    }
+    return simd_find_substring_case_insensitive(value.data, cast(u64, value.length), lower_sub_buffer.data, cast(u64, sub_value.length)) >= 0;
 }
 
 u8 to_lowercase(u8 char) {
@@ -363,6 +354,7 @@ program_directory: string;
 init_subsystems() {
     init_exception_handler();
     init_memory();
+    init_simd();
     get_home_directory();
     init_logging();
     init_workspaces();

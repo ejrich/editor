@@ -550,13 +550,7 @@ Buffer* get_or_open_file_buffer(Workspace* workspace, string path, string relati
 }
 
 bool is_file_binary(string file) {
-    each i in clamp(file.length, 0, 500) {
-        if file[i] == 0 {
-            return true;
-        }
-    }
-
-    return false;
+    return simd_contains_zero_byte(file.data, cast(u64, clamp(file.length, 0, 500)));
 }
 
 BufferWindow* open_buffer_window(Workspace* workspace, Buffer* buffer) {
@@ -3298,6 +3292,7 @@ resize_buffers() {
         adjust_start_line(get_active_diff_window(workspace));
         return;
     }
+
     if workspace.left_window.displayed
         adjust_start_line(workspace.left_window.buffer_window);
     if workspace.right_window.displayed
@@ -4269,27 +4264,51 @@ find_value_in_buffer(string value, bool next) {
         cursor++;
         while true {
             // Only check if there are enough characters in the line to match the string
-            while cursor + value.length <= line.length {
-                if get_char(line, cursor) == value[0] {
-                    matched := true;
-                    each i in 1..value.length - 1 {
-                        if get_char(line, cursor + i) != value[i] {
-                            matched = false;
+            if line.child == null && cursor + value.length <= line.length {
+                search_length: u64 = cast(u64, line.length - cursor);
+                if wrapped && line_number == start_line {
+                    max_end := cast(u64, start_cursor + value.length);
+                    if max_end < cast(u64, line.length) {
+                        if max_end <= cast(u64, cursor) {
+                            search_length = 0;
+                        }
+                        else {
+                            search_length = max_end - cast(u64, cursor);
+                        }
+                    }
+                }
+
+                if search_length >= cast(u64, value.length) {
+                    found_offset := simd_find_substring(line.data.data + cursor, search_length, value.data, cast(u64, value.length));
+                    if found_offset >= 0 {
+                        cursor += cast(u32, found_offset);
+                        found = true;
+                    }
+                }
+            }
+            else {
+                while cursor + value.length <= line.length {
+                    if get_char(line, cursor) == value[0] {
+                        matched := true;
+                        each i in 1..value.length - 1 {
+                            if get_char(line, cursor + i) != value[i] {
+                                matched = false;
+                                break;
+                            }
+                        }
+
+                        if matched {
+                            found = true;
                             break;
                         }
                     }
 
-                    if matched {
-                        found = true;
+                    if wrapped && line_number == start_line && cursor == start_cursor {
                         break;
                     }
-                }
 
-                if wrapped && line_number == start_line && cursor == start_cursor {
-                    break;
+                    cursor++;
                 }
-
-                cursor++;
             }
 
             if found || (wrapped && line_number == start_line) {
@@ -4313,28 +4332,61 @@ find_value_in_buffer(string value, bool next) {
         cursor--;
         while true {
             // Only check if there are enough characters in the line to match the string
-            while line.length >= value.length && cursor >= value.length - 1 {
-                if get_char(line, cursor) == value[value.length - 1] {
+            if line.child == null && line.length >= value.length && cursor >= value.length - 1 {
+                min_cursor: u32 = value.length - 1;
+                if wrapped && line_number == start_line && start_cursor > min_cursor {
+                    min_cursor = start_cursor;
+                }
+
+                last_char := value[value.length - 1];
+                search_end: u64 = cast(u64, cursor) + 1;
+                while search_end > cast(u64, min_cursor) {
+                    found_offset := simd_find_byte_reverse(line.data.data + min_cursor, search_end - cast(u64, min_cursor), last_char);
+                    if found_offset < 0 break;
+
+                    candidate_end := min_cursor + cast(u32, found_offset);
+                    candidate_start := candidate_end - (value.length - 1);
                     matched := true;
-                    each i in 1..value.length - 1 {
-                        if get_char(line, cursor - i) != value[value.length - 1 - i] {
+                    each i in value.length - 1 {
+                        if line.data[candidate_start + i] != value[i] {
                             matched = false;
                             break;
                         }
                     }
 
                     if matched {
-                        cursor -= value.length - 1;
+                        cursor = candidate_start;
                         found = true;
                         break;
                     }
-                }
 
-                if wrapped && line_number == start_line && cursor == start_cursor {
-                    break;
+                    search_end = cast(u64, candidate_end);
                 }
+            }
+            else {
+                while line.length >= value.length && cursor >= value.length - 1 {
+                    if get_char(line, cursor) == value[value.length - 1] {
+                        matched := true;
+                        each i in 1..value.length - 1 {
+                            if get_char(line, cursor - i) != value[value.length - 1 - i] {
+                                matched = false;
+                                break;
+                            }
+                        }
 
-                cursor--;
+                        if matched {
+                            cursor -= value.length - 1;
+                            found = true;
+                            break;
+                        }
+                    }
+
+                    if wrapped && line_number == start_line && cursor == start_cursor {
+                        break;
+                    }
+
+                    cursor--;
+                }
             }
 
             if found || (wrapped && line_number == start_line) {
