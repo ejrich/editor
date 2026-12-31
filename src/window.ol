@@ -35,16 +35,1103 @@ init_display() {
         window_update_write_pipe = window_update_pipes[1];
 
         wayland_display := wl_display_connect(null);
-        if wayland_display != null {
+        if wayland_display {
             linux_window_backend = LinuxWindowBackend.Wayland;
             window.wl_display = wayland_display;
             window.handle = wayland_display;
-
             init_wayland_display();
+        }
+        else {
+            linux_window_backend = LinuxWindowBackend.X11;
+            init_x11_display();
+        }
+    }
+    else #if os == OS.Windows {
+        init_win32_display();
+    }
+}
+
+create_window() {
+    #if os == OS.Linux {
+        if linux_window_backend == LinuxWindowBackend.Wayland {
+            create_wayland_window();
+            log("Opened Wayland window of size %x% with handle %\n", settings.window_width, settings.window_height, window.handle);
+        }
+        else {
+            create_x11_window();
+            log("Opened X11 window of size %x% with handle %\n", settings.window_width, settings.window_height, window.handle);
+        }
+    }
+    else #if os == OS.Windows {
+        create_win32_window();
+        log("Opened window of size %x% with handle %\n", settings.window_width, settings.window_height, window.handle);
+    }
+}
+
+close_window() {
+    #if os == OS.Linux {
+        if linux_window_backend == LinuxWindowBackend.Wayland {
+            close_wayland_window();
+            log("Wayland window % closed\n", window.handle);
+        }
+        else {
+            close_x11_window();
+            log("X11 window % closed\n", window.handle);
+        }
+    }
+    else #if os == OS.Windows {
+        close_win32_window();
+        log("Window % closed\n", window.handle);
+    }
+}
+
+// Poll new events from the window and dispatch the necessary event handlers
+handle_inputs() {
+    #if os == OS.Linux {
+        if linux_window_backend == LinuxWindowBackend.Wayland {
+            handle_wayland_inputs();
+        }
+        else {
+            handle_x11_inputs();
+        }
+    }
+    else #if os == OS.Windows {
+        handle_win32_inputs();
+    }
+}
+
+trigger_window_update() {
+    #if os == OS.Linux {
+        ping: u8 = 1;
+        write(window_update_write_pipe, &ping, 1);
+    }
+    #if os == OS.Windows {
+        SendNotifyMessageW(window.handle, MessageType.WM_USER, 0, 0);
+    }
+}
+
+float, float get_cursor_position() {
+    #if os == OS.Linux {
+        if linux_window_backend == LinuxWindowBackend.Wayland {
+            return get_wayland_cursor_position();
+        }
+        else {
+            return get_x11_cursor_position();
+        }
+    }
+    else #if os == OS.Windows {
+        return get_win32_cursor_position();
+    }
+}
+
+#if os == OS.Linux {
+    CLIPBOARD: s64;
+
+    set_wayland_clipboard_selection() {
+        if wayland_data_device_manager == null || wayland_data_device == null return;
+
+        if wayland_data_source {
+            wl_data_source_destroy(wayland_data_source);
+            wayland_data_source = null;
+        }
+
+        wayland_data_source = wl_data_device_manager_create_data_source(wayland_data_device_manager);
+        if wayland_data_source == null return;
+
+        wl_data_source_add_listener(wayland_data_source, &wayland_data_source_listener, null);
+        utf8_mime := "text/plain;charset=utf-8"; #const
+        utf8_string_mime := "UTF8_STRING"; #const
+        plain_mime := "text/plain"; #const
+        wl_data_source_offer(wayland_data_source, utf8_mime.data);
+        wl_data_source_offer(wayland_data_source, utf8_string_mime.data);
+        wl_data_source_offer(wayland_data_source, plain_mime.data);
+
+        wayland_owns_selection = true;
+        wl_data_device_set_selection(wayland_data_device, wayland_data_source, wayland_last_input_serial);
+        wl_display_flush(window.wl_display);
+    }
+
+    init_wayland_clipboard() {
+        if wayland_selection_offer != null && wayland_selection_mime.length > 0 && !wayland_owns_selection {
+            request_wayland_clipboard_read(wayland_selection_offer, wayland_selection_mime);
+        }
+    }
+}
+
+#private
+
+// ==================== Shared ====================
+
+resize_window(u32 width, u32 height) {
+    settings = { window_width = width; window_height = height; }
+    handle_window_resize();
+}
+
+float, float convert_coordinates(int x, int y) {
+    width_scale := cast(float, settings.window_width / 2);
+    x_pos := (x - width_scale) / width_scale;
+
+    height_scale := cast(float, settings.window_height / 2);
+    y_pos := (height_scale - y) / height_scale;
+
+    return x_pos, y_pos;
+}
+
+KeyCode, ModCode select_keycode(KeyCode code, KeyCode shifted_code, ModCode mod_code) {
+    if mod_code & ModCode.Shift
+        return shifted_code, mod_code & (ModCode.Alt | ModCode.Control);
+
+    return code, mod_code;
+}
+
+#if os == OS.Linux {
+    #import X11
+    #import wayland
+    #import xkbcommon
+
+    // ==================== Linux Shared ====================
+
+    window_update_read_pipe: int;
+    window_update_write_pipe: int;
+    fd_listen_count: int;
+
+    struct BitmapHeader {
+        magic: u16;
+        size1: u16;
+        size2: u16;
+        reserved0: u16;
+        reserved1: u16;
+        offset1: u16;
+        offset2: u16;
+        header1: u16;
+        header2: u16;
+        width1: u16;
+        width2: u16;
+        height1: u16;
+        height2: u16;
+    }
+
+    KeyCode, ModCode convert_codes(u64 keysym, ModCode mod_code) {
+        if (keysym & 0xFF00) == 0 {
+            if keysym >= 'a' && keysym <= 'z'
+                return cast(KeyCode, keysym), mod_code;
+
+            if keysym >= '0' && keysym <= '9' {
+                if mod_code & ModCode.Shift {
+                    mod_code &= ModCode.Alt | ModCode.Control;
+                    switch keysym {
+                        case '0'; keysym = ')';
+                        case '1'; keysym = '!';
+                        case '2'; keysym = '@';
+                        case '3'; keysym = '#';
+                        case '4'; keysym = '$';
+                        case '5'; keysym = '%';
+                        case '6'; keysym = '^';
+                        case '7'; keysym = '&';
+                        case '8'; keysym = '*';
+                        case '9'; keysym = '(';
+                    }
+                }
+                return cast(KeyCode, keysym), mod_code;
+            }
+
+            switch keysym {
+                case ';';  return select_keycode(KeyCode.Semicolon, KeyCode.Colon, mod_code);
+                case '=';  return select_keycode(KeyCode.Equals, KeyCode.Plus, mod_code);
+                case ',';  return select_keycode(KeyCode.Comma, KeyCode.LessThan, mod_code);
+                case '-';  return select_keycode(KeyCode.Minus, KeyCode.Underscore, mod_code);
+                case '.';  return select_keycode(KeyCode.Period, KeyCode.GreaterThan, mod_code);
+                case '/';  return select_keycode(KeyCode.ForwardSlash, KeyCode.Question, mod_code);
+                case '`';  return select_keycode(KeyCode.Tick, KeyCode.Tilde, mod_code);
+                case '[';  return select_keycode(KeyCode.OpenBracket, KeyCode.OpenBrace, mod_code);
+                case '\\'; return select_keycode(KeyCode.BackSlash, KeyCode.Pipe, mod_code);
+                case ']';  return select_keycode(KeyCode.CloseBracket, KeyCode.CloseBrace, mod_code);
+                case '\''; return select_keycode(KeyCode.Apostrophe, KeyCode.Quotation, mod_code);
+            }
+
+            return cast(KeyCode, keysym), mod_code;
+        }
+
+        if keysym >= XK_F1 && keysym <= XK_F12 return cast(KeyCode, keysym - 0xFEBE), mod_code;
+
+        switch keysym {
+            case XK_BackSpace; return KeyCode.Backspace, mod_code;
+            case XK_Tab;       return KeyCode.Tab, mod_code;
+            case XK_Return;    return KeyCode.Enter, mod_code;
+            case XK_Escape;    return KeyCode.Escape, mod_code;
+            case XK_Left;      return KeyCode.Left, mod_code;
+            case XK_Up;        return KeyCode.Up, mod_code;
+            case XK_Right;     return KeyCode.Right, mod_code;
+            case XK_Down;      return KeyCode.Down, mod_code;
+            case XK_Shift_L;
+            case XK_Shift_R;   return KeyCode.Shift, mod_code;
+            case XK_Control_L;
+            case XK_Control_R; return KeyCode.Control, mod_code;
+            case XK_Alt_L;
+            case XK_Alt_R;     return KeyCode.Alt, mod_code;
+            case XK_Delete;    return KeyCode.Delete, mod_code;
+        }
+
+        return KeyCode.Unhandled, mod_code;
+    }
+
+    // ==================== Wayland ====================
+
+    wayland_registry: wl_registry*;
+    wayland_compositor: wl_compositor*;
+    wayland_shm: wl_shm*;
+    wayland_xdg_wm_base: xdg_wm_base*;
+    wayland_xdg_surface: xdg_surface*;
+    wayland_xdg_toplevel: xdg_toplevel*;
+    wayland_decoration_manager: zxdg_decoration_manager_v1*;
+    wayland_toplevel_decoration: zxdg_toplevel_decoration_v1*;
+    wayland_icon_manager: xdg_toplevel_icon_manager_v1*;
+    wayland_toplevel_icon: xdg_toplevel_icon_v1*;
+    wayland_icon_buffer: wl_buffer*;
+    wayland_seat: wl_seat*;
+    wayland_keyboard: wl_keyboard*;
+    wayland_pointer: wl_pointer*;
+    wayland_output: wl_output*;
+    wayland_data_device_manager: wl_data_device_manager*;
+    wayland_data_device: wl_data_device*;
+    wayland_data_source: wl_data_source*;
+    wayland_pending_offer: wl_data_offer*;
+    wayland_selection_offer: wl_data_offer*;
+
+    wayland_xkb_context: xkb_context*;
+    wayland_xkb_keymap: xkb_keymap*;
+    wayland_xkb_state: xkb_state*;
+
+    wayland_fd: int;
+    wayland_configured := false;
+    wayland_pending_width: s32;
+    wayland_pending_height: s32;
+    wayland_pointer_x: float64;
+    wayland_pointer_y: float64;
+    wayland_current_mod_code: ModCode;
+    wayland_last_input_serial: u32;
+
+    wayland_repeat_rate: s32 = 25;
+    wayland_repeat_delay: s32 = 600;
+    wayland_repeat_active := false;
+    wayland_repeat_keycode: u32;
+    wayland_repeat_next_time: u64;
+
+    wayland_owns_selection := false;
+    wayland_pending_offer_mime: string;
+    wayland_selection_mime: string;
+
+    wayland_registry_listener: wl_registry_listener;
+    wayland_xdg_wm_base_listener: xdg_wm_base_listener;
+    wayland_xdg_surface_listener: xdg_surface_listener;
+    wayland_xdg_toplevel_listener: xdg_toplevel_listener;
+    wayland_seat_listener: wl_seat_listener;
+    wayland_keyboard_listener: wl_keyboard_listener;
+    wayland_pointer_listener: wl_pointer_listener;
+    wayland_output_listener: wl_output_listener;
+    wayland_data_device_listener: wl_data_device_listener;
+    wayland_data_source_listener: wl_data_source_listener;
+    wayland_data_offer_listener: wl_data_offer_listener;
+
+    LINUX_BTN_LEFT: u32   = 0x110; #const
+    LINUX_BTN_RIGHT: u32  = 0x111; #const
+    LINUX_BTN_MIDDLE: u32 = 0x112; #const
+    LINUX_BTN_SIDE: u32   = 0x113; #const
+    LINUX_BTN_EXTRA: u32  = 0x114; #const
+
+    init_wayland_display() {
+        wayland_registry_listener = {
+            global = on_wayland_registry_global;
+            global_remove = on_wayland_registry_global_remove;
+        }
+        wayland_xdg_wm_base_listener = {
+            ping = on_wayland_xdg_wm_base_ping;
+        }
+        wayland_xdg_surface_listener = {
+            configure = on_wayland_xdg_surface_configure;
+        }
+        wayland_xdg_toplevel_listener = {
+            configure = on_wayland_xdg_toplevel_configure;
+            close = on_wayland_xdg_toplevel_close;
+            configure_bounds = on_wayland_xdg_toplevel_configure_bounds;
+            wm_capabilities = on_wayland_xdg_toplevel_wm_capabilities;
+        }
+        wayland_seat_listener = {
+            capabilities = on_wayland_seat_capabilities;
+            name = on_wayland_seat_name;
+        }
+        wayland_keyboard_listener = {
+            keymap = on_wayland_keyboard_keymap;
+            enter = on_wayland_keyboard_enter;
+            leave = on_wayland_keyboard_leave;
+            key = on_wayland_keyboard_key;
+            modifiers = on_wayland_keyboard_modifiers;
+            repeat_info = on_wayland_keyboard_repeat_info;
+        }
+        wayland_pointer_listener = {
+            enter = on_wayland_pointer_enter;
+            leave = on_wayland_pointer_leave;
+            motion = on_wayland_pointer_motion;
+            button = on_wayland_pointer_button;
+            axis = on_wayland_pointer_axis;
+            frame = on_wayland_pointer_frame;
+            axis_source = on_wayland_pointer_axis_source;
+            axis_stop = on_wayland_pointer_axis_stop;
+            axis_discrete = on_wayland_pointer_axis_discrete;
+            axis_value120 = on_wayland_pointer_axis_value120;
+            axis_relative_direction = on_wayland_pointer_axis_relative_direction;
+        }
+        wayland_output_listener = {
+            geometry = on_wayland_output_geometry;
+            mode = on_wayland_output_mode;
+            done = on_wayland_output_done;
+            scale = on_wayland_output_scale;
+            name = on_wayland_output_name;
+            description = on_wayland_output_description;
+        }
+        wayland_data_device_listener = {
+            data_offer = on_wayland_data_device_data_offer;
+            enter = on_wayland_data_device_enter;
+            leave = on_wayland_data_device_leave;
+            motion = on_wayland_data_device_motion;
+            drop = on_wayland_data_device_drop;
+            selection = on_wayland_data_device_selection;
+        }
+        wayland_data_source_listener = {
+            target = on_wayland_data_source_target;
+            send = on_wayland_data_source_send;
+            cancelled = on_wayland_data_source_cancelled;
+            dnd_drop_performed = on_wayland_data_source_dnd_drop_performed;
+            dnd_finished = on_wayland_data_source_dnd_finished;
+            action = on_wayland_data_source_action;
+        }
+        wayland_data_offer_listener = {
+            offer = on_wayland_data_offer_offer;
+            source_actions = on_wayland_data_offer_source_actions;
+            action = on_wayland_data_offer_action;
+        }
+
+        wayland_xkb_context = xkb_context_new(xkb_context_flags.XKB_CONTEXT_NO_FLAGS);
+
+        wayland_registry = wl_display_get_registry(window.wl_display);
+        wl_registry_add_listener(wayland_registry, &wayland_registry_listener, null);
+        wl_display_roundtrip(window.wl_display);
+
+        if wayland_data_device_manager != null && wayland_seat != null {
+            wayland_data_device = wl_data_device_manager_get_data_device(wayland_data_device_manager, wayland_seat);
+            wl_data_device_add_listener(wayland_data_device, &wayland_data_device_listener, null);
+        }
+
+        wl_display_roundtrip(window.wl_display);
+
+        if display_width == 0 || display_height == 0 {
+            display_width = 1920;
+            display_height = 1080;
+        }
+
+        wayland_fd = wl_display_get_fd(window.wl_display);
+        if window_update_read_pipe > wayland_fd {
+            fd_listen_count = window_update_read_pipe + 1;
+        }
+        else {
+            fd_listen_count = wayland_fd + 1;
+        }
+    }
+
+    create_wayland_window() {
+        if wayland_compositor == null || wayland_xdg_wm_base == null {
+            log("Wayland compositor or xdg_wm_base not available\n");
+            exit_program(1);
+        }
+
+        window.wl_surface = wl_compositor_create_surface(wayland_compositor);
+        wayland_xdg_surface = xdg_wm_base_get_xdg_surface(wayland_xdg_wm_base, window.wl_surface);
+        xdg_surface_add_listener(wayland_xdg_surface, &wayland_xdg_surface_listener, null);
+
+        wayland_xdg_toplevel = xdg_surface_get_toplevel(wayland_xdg_surface);
+        xdg_toplevel_add_listener(wayland_xdg_toplevel, &wayland_xdg_toplevel_listener, null);
+
+        xdg_toplevel_set_title(wayland_xdg_toplevel, application_name.data);
+        xdg_toplevel_set_app_id(wayland_xdg_toplevel, application_name.data);
+
+        if wayland_decoration_manager {
+            wayland_toplevel_decoration = zxdg_decoration_manager_v1_get_toplevel_decoration(wayland_decoration_manager, wayland_xdg_toplevel);
+            if wayland_toplevel_decoration {
+                zxdg_toplevel_decoration_v1_set_mode(wayland_toplevel_decoration, zxdg_toplevel_decoration_v1_mode.ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+            }
+        }
+
+        set_wayland_window_icon();
+
+        wl_surface_commit(window.wl_surface);
+        wl_display_roundtrip(window.wl_display);
+    }
+
+    set_wayland_window_icon() {
+        if wayland_icon_manager == null || wayland_shm == null || wayland_xdg_toplevel == null return;
+
+        icon_bits: u8*;
+        #if DEVELOPER {
+            program_directory := get_program_directory();
+            icon_file_path := temp_string(program_directory, "/Editor.bmp");
+            found, icon_file := read_file(icon_file_path, allocate);
+            if !found return;
+            defer free_allocation(icon_file.data);
+            icon_bits = icon_file.data;
+        }
+        else {
+            icon_bits = __icon_bitmap.data;
+        }
+
+        icon_header := cast(BitmapHeader*, icon_bits);
+        width := cast(s32, icon_header.width1);
+        height := cast(s32, icon_header.height1);
+        if width <= 0 || height <= 0 || width != height return;
+
+        stride := width * 4;
+        byte_size := cast(u64, stride * height);
+
+        icon_memfd_name := "editor-icon"; #const
+        fd := memfd_create(icon_memfd_name.data, 1);
+        if fd < 0 return;
+
+        if ftruncate(fd, byte_size) != 0 {
+            close(fd);
             return;
         }
 
-        linux_window_backend = LinuxWindowBackend.X11;
+        mapped := mmap(null, byte_size, Prot.PROT_READ | Prot.PROT_WRITE, MmapFlags.MAP_SHARED, fd, 0);
+        if cast(s64, mapped) == -1 {
+            close(fd);
+            return;
+        }
+
+        destination := cast(u32*, mapped);
+        bitmap_data := cast(u32*, icon_bits + icon_header.offset1);
+        each x in width {
+            each y in height {
+                destination[x + (height - 1 - y) * width] = bitmap_data[x + y * width];
+            }
+        }
+        munmap(mapped, byte_size);
+
+        pool := wl_shm_create_pool(wayland_shm, fd, cast(s32, byte_size));
+        close(fd);
+        if pool == null return;
+
+        wayland_icon_buffer = wl_shm_pool_create_buffer(pool, 0, width, height, stride, cast(u32, wl_shm_format.WL_SHM_FORMAT_ARGB8888));
+        wl_shm_pool_destroy(pool);
+        if wayland_icon_buffer == null return;
+
+        wayland_toplevel_icon = xdg_toplevel_icon_manager_v1_create_icon(wayland_icon_manager);
+        if wayland_toplevel_icon == null return;
+
+        xdg_toplevel_icon_v1_add_buffer(wayland_toplevel_icon, wayland_icon_buffer, 1);
+        xdg_toplevel_icon_manager_v1_set_icon(wayland_icon_manager, wayland_xdg_toplevel, wayland_toplevel_icon);
+    }
+
+    close_wayland_window() {
+        if wayland_toplevel_icon {
+            xdg_toplevel_icon_v1_destroy(wayland_toplevel_icon);
+            wayland_toplevel_icon = null;
+        }
+        if wayland_icon_buffer {
+            wl_buffer_destroy(wayland_icon_buffer);
+            wayland_icon_buffer = null;
+        }
+        if wayland_icon_manager {
+            xdg_toplevel_icon_manager_v1_destroy(wayland_icon_manager);
+            wayland_icon_manager = null;
+        }
+        if wayland_shm {
+            wl_shm_destroy(wayland_shm);
+            wayland_shm = null;
+        }
+        if wayland_toplevel_decoration {
+            zxdg_toplevel_decoration_v1_destroy(wayland_toplevel_decoration);
+            wayland_toplevel_decoration = null;
+        }
+        if wayland_decoration_manager {
+            zxdg_decoration_manager_v1_destroy(wayland_decoration_manager);
+            wayland_decoration_manager = null;
+        }
+        if wayland_xdg_toplevel {
+            xdg_toplevel_destroy(wayland_xdg_toplevel);
+            wayland_xdg_toplevel = null;
+        }
+        if wayland_xdg_surface {
+            xdg_surface_destroy(wayland_xdg_surface);
+            wayland_xdg_surface = null;
+        }
+        if window.wl_surface {
+            wl_surface_destroy(window.wl_surface);
+            window.wl_surface = null;
+        }
+        if wayland_data_source {
+            wl_data_source_destroy(wayland_data_source);
+            wayland_data_source = null;
+        }
+        if wayland_selection_offer {
+            wl_data_offer_destroy(wayland_selection_offer);
+            wayland_selection_offer = null;
+        }
+        if wayland_data_device {
+            wl_data_device_destroy(wayland_data_device);
+            wayland_data_device = null;
+        }
+        if wayland_data_device_manager {
+            wl_data_device_manager_destroy(wayland_data_device_manager);
+            wayland_data_device_manager = null;
+        }
+        if wayland_keyboard {
+            wl_keyboard_destroy(wayland_keyboard);
+            wayland_keyboard = null;
+        }
+        if wayland_pointer {
+            wl_pointer_destroy(wayland_pointer);
+            wayland_pointer = null;
+        }
+        if wayland_seat {
+            wl_seat_destroy(wayland_seat);
+            wayland_seat = null;
+        }
+        if wayland_output {
+            wl_output_destroy(wayland_output);
+            wayland_output = null;
+        }
+        if wayland_xdg_wm_base {
+            xdg_wm_base_destroy(wayland_xdg_wm_base);
+            wayland_xdg_wm_base = null;
+        }
+        if wayland_compositor {
+            wl_compositor_destroy(wayland_compositor);
+            wayland_compositor = null;
+        }
+        if wayland_registry {
+            wl_registry_destroy(wayland_registry);
+            wayland_registry = null;
+        }
+        if wayland_xkb_state {
+            xkb_state_unref(wayland_xkb_state);
+            wayland_xkb_state = null;
+        }
+        if wayland_xkb_keymap {
+            xkb_keymap_unref(wayland_xkb_keymap);
+            wayland_xkb_keymap = null;
+        }
+        if wayland_xkb_context {
+            xkb_context_unref(wayland_xkb_context);
+            wayland_xkb_context = null;
+        }
+        if window.wl_display {
+            wl_display_disconnect(window.wl_display);
+            window.wl_display = null;
+        }
+    }
+
+    handle_wayland_inputs() {
+        while wl_display_prepare_read(window.wl_display) != 0 {
+            wl_display_dispatch_pending(window.wl_display);
+        }
+        wl_display_flush(window.wl_display);
+
+        fd_set: Fd_Set;
+        clear_fd_set(&fd_set);
+        set_fd_set(&fd_set, wayland_fd);
+        set_fd_set(&fd_set, window_update_read_pipe);
+
+        timeout: Timeval = { tv_sec = 10; }
+        if wayland_repeat_active && wayland_repeat_rate > 0 {
+            now := get_performance_counter();
+            if now >= wayland_repeat_next_time {
+                timeout = { tv_sec = 0; tv_usec = 0; }
+            }
+            else {
+                frequency := get_performance_frequency();
+                remaining_ticks := wayland_repeat_next_time - now;
+                remaining_microseconds := (remaining_ticks * 1000000) / frequency;
+                timeout = {
+                    tv_sec = remaining_microseconds / 1000000;
+                    tv_usec = remaining_microseconds % 1000000;
+                }
+            }
+        }
+
+        ready := select(fd_listen_count, &fd_set, null, null, &timeout);
+
+        if ready > 0 && is_fd_set(&fd_set, wayland_fd) {
+            if wl_display_read_events(window.wl_display) < 0 {
+                signal_shutdown();
+                return;
+            }
+            wl_display_dispatch_pending(window.wl_display);
+        }
+        else {
+            wl_display_cancel_read(window.wl_display);
+        }
+
+        if ready > 0 && is_fd_set(&fd_set, window_update_read_pipe) {
+            buffer: CArray<u8>[100];
+            read(window_update_read_pipe, &buffer, buffer.length);
+        }
+
+        if wayland_repeat_active && wayland_repeat_rate > 0 {
+            now := get_performance_counter();
+            if now >= wayland_repeat_next_time {
+                dispatch_wayland_key(wayland_repeat_keycode, PressState.Down | PressState.Held);
+                interval_ticks := get_performance_frequency() / cast(u64, wayland_repeat_rate);
+                wayland_repeat_next_time = now + interval_ticks;
+            }
+        }
+    }
+
+    float, float get_wayland_cursor_position() {
+        return convert_coordinates(cast(int, wayland_pointer_x), cast(int, wayland_pointer_y));
+    }
+
+    on_wayland_registry_global(void* data, wl_registry* registry, u32 name, u8* interface_name_pointer, u32 version) {
+        interface_name := convert_c_string(interface_name_pointer);
+        if interface_name == "wl_compositor" {
+            bind_version: u32 = 4;
+            if version < bind_version bind_version = version;
+            wayland_compositor = cast(wl_compositor*, wl_registry_bind(registry, name, &wl_compositor_interface, bind_version));
+        }
+        else if interface_name == "xdg_wm_base" {
+            bind_version: u32 = 1;
+            if version < bind_version bind_version = version;
+            wayland_xdg_wm_base = cast(xdg_wm_base*, wl_registry_bind(registry, name, &xdg_wm_base_interface, bind_version));
+            xdg_wm_base_add_listener(wayland_xdg_wm_base, &wayland_xdg_wm_base_listener, null);
+        }
+        else if interface_name == "zxdg_decoration_manager_v1" {
+            wayland_decoration_manager = cast(zxdg_decoration_manager_v1*, wl_registry_bind(registry, name, &zxdg_decoration_manager_v1_interface, 1));
+        }
+        else if interface_name == "wl_shm" && wayland_shm == null {
+            wayland_shm = cast(wl_shm*, wl_registry_bind(registry, name, &wl_shm_interface, 1));
+        }
+        else if interface_name == "xdg_toplevel_icon_manager_v1" && wayland_icon_manager == null {
+            wayland_icon_manager = cast(xdg_toplevel_icon_manager_v1*, wl_registry_bind(registry, name, &xdg_toplevel_icon_manager_v1_interface, 1));
+        }
+        else if interface_name == "wl_seat" && wayland_seat == null {
+            bind_version: u32 = 5;
+            if version < bind_version bind_version = version;
+            wayland_seat = cast(wl_seat*, wl_registry_bind(registry, name, &wl_seat_interface, bind_version));
+            wl_seat_add_listener(wayland_seat, &wayland_seat_listener, null);
+        }
+        else if interface_name == "wl_output" && wayland_output == null {
+            bind_version: u32 = 2;
+            if version < bind_version bind_version = version;
+            wayland_output = cast(wl_output*, wl_registry_bind(registry, name, &wl_output_interface, bind_version));
+            wl_output_add_listener(wayland_output, &wayland_output_listener, null);
+        }
+        else if interface_name == "wl_data_device_manager" && wayland_data_device_manager == null {
+            bind_version: u32 = 3;
+            if version < bind_version bind_version = version;
+            wayland_data_device_manager = cast(wl_data_device_manager*, wl_registry_bind(registry, name, &wl_data_device_manager_interface, bind_version));
+        }
+    }
+
+    on_wayland_registry_global_remove(void* data, wl_registry* registry, u32 name) {}
+
+    on_wayland_xdg_wm_base_ping(void* data, xdg_wm_base* wm_base, u32 serial) {
+        xdg_wm_base_pong(wm_base, serial);
+    }
+
+    on_wayland_xdg_surface_configure(void* data, xdg_surface* surface, u32 serial) {
+        xdg_surface_ack_configure(surface, serial);
+        wayland_configured = true;
+
+        if wayland_pending_width > 0 && wayland_pending_height > 0 {
+            new_width := cast(u32, wayland_pending_width);
+            new_height := cast(u32, wayland_pending_height);
+            if settings.window_width != new_width || settings.window_height != new_height {
+                resize_window(new_width, new_height);
+            }
+        }
+    }
+
+    on_wayland_xdg_toplevel_configure(void* data, xdg_toplevel* toplevel, s32 width, s32 height, wl_array* states) {
+        if width > 0  wayland_pending_width = width;
+        if height > 0 wayland_pending_height = height;
+    }
+
+    on_wayland_xdg_toplevel_close(void* data, xdg_toplevel* toplevel) {
+        signal_shutdown();
+    }
+
+    on_wayland_xdg_toplevel_configure_bounds(void* data, xdg_toplevel* toplevel, s32 width, s32 height) {}
+
+    on_wayland_xdg_toplevel_wm_capabilities(void* data, xdg_toplevel* toplevel, wl_array* capabilities) {}
+
+    on_wayland_output_geometry(void* data, wl_output* output, s32 x, s32 y, s32 physical_width, s32 physical_height, s32 subpixel, u8* make, u8* model, s32 transform) {}
+
+    on_wayland_output_mode(void* data, wl_output* output, u32 flags, s32 width, s32 height, s32 refresh) {
+        if (flags & cast(u32, wl_output_mode.WL_OUTPUT_MODE_CURRENT)) != 0 {
+            if width > 0 && height > 0 {
+                display_width = cast(u32, width);
+                display_height = cast(u32, height);
+            }
+        }
+    }
+
+    on_wayland_output_done(void* data, wl_output* output) {}
+    on_wayland_output_scale(void* data, wl_output* output, s32 factor) {}
+    on_wayland_output_name(void* data, wl_output* output, u8* name) {}
+    on_wayland_output_description(void* data, wl_output* output, u8* description) {}
+
+    on_wayland_seat_capabilities(void* data, wl_seat* seat, u32 capabilities) {
+        has_keyboard := (capabilities & cast(u32, wl_seat_capability.WL_SEAT_CAPABILITY_KEYBOARD)) != 0;
+        if has_keyboard && wayland_keyboard == null {
+            wayland_keyboard = wl_seat_get_keyboard(seat);
+            wl_keyboard_add_listener(wayland_keyboard, &wayland_keyboard_listener, null);
+        }
+        else if !has_keyboard && wayland_keyboard != null {
+            wl_keyboard_destroy(wayland_keyboard);
+            wayland_keyboard = null;
+            wayland_repeat_active = false;
+        }
+
+        has_pointer := (capabilities & cast(u32, wl_seat_capability.WL_SEAT_CAPABILITY_POINTER)) != 0;
+        if has_pointer && wayland_pointer == null {
+            wayland_pointer = wl_seat_get_pointer(seat);
+            wl_pointer_add_listener(wayland_pointer, &wayland_pointer_listener, null);
+        }
+        else if !has_pointer && wayland_pointer != null {
+            wl_pointer_destroy(wayland_pointer);
+            wayland_pointer = null;
+        }
+    }
+
+    on_wayland_seat_name(void* data, wl_seat* seat, u8* name) {}
+
+    on_wayland_keyboard_keymap(void* data, wl_keyboard* keyboard, u32 format, s32 fd, u32 size) {
+        defer close(fd);
+
+        if format != cast(u32, wl_keyboard_keymap_format.WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1) || wayland_xkb_context == null {
+            return;
+        }
+
+        mapped := mmap(null, cast(u64, size), Prot.PROT_READ, MmapFlags.MAP_PRIVATE, fd, 0);
+        if cast(s64, mapped) == -1 {
+            return;
+        }
+        defer munmap(mapped, cast(u64, size));
+
+        new_keymap := xkb_keymap_new_from_string(wayland_xkb_context, cast(u8*, mapped), xkb_keymap_format.XKB_KEYMAP_FORMAT_TEXT_V1, xkb_keymap_compile_flags.XKB_KEYMAP_COMPILE_NO_FLAGS);
+        if new_keymap == null return;
+
+        new_state := xkb_state_new(new_keymap);
+        if new_state == null {
+            xkb_keymap_unref(new_keymap);
+            return;
+        }
+
+        if wayland_xkb_state  xkb_state_unref(wayland_xkb_state);
+        if wayland_xkb_keymap xkb_keymap_unref(wayland_xkb_keymap);
+
+        wayland_xkb_keymap = new_keymap;
+        wayland_xkb_state = new_state;
+    }
+
+    on_wayland_keyboard_enter(void* data, wl_keyboard* keyboard, u32 serial, wl_surface* surface, wl_array* keys) {
+        wayland_last_input_serial = serial;
+    }
+
+    on_wayland_keyboard_leave(void* data, wl_keyboard* keyboard, u32 serial, wl_surface* surface) {
+        wayland_repeat_active = false;
+    }
+
+    on_wayland_keyboard_key(void* data, wl_keyboard* keyboard, u32 serial, u32 time, u32 key, u32 state) {
+        wayland_last_input_serial = serial;
+        xkb_keycode := key + 8;
+
+        if state == cast(u32, wl_keyboard_key_state.WL_KEYBOARD_KEY_STATE_PRESSED) {
+            dispatch_wayland_key(xkb_keycode, PressState.Down);
+
+            if wayland_repeat_rate > 0 && wayland_xkb_keymap != null && xkb_keymap_key_repeats(wayland_xkb_keymap, xkb_keycode) != 0 {
+                wayland_repeat_active = true;
+                wayland_repeat_keycode = xkb_keycode;
+                delay_ticks := (cast(u64, wayland_repeat_delay) * get_performance_frequency()) / 1000;
+                wayland_repeat_next_time = get_performance_counter() + delay_ticks;
+            }
+        }
+        else if state == cast(u32, wl_keyboard_key_state.WL_KEYBOARD_KEY_STATE_RELEASED) {
+            if wayland_repeat_active && wayland_repeat_keycode == xkb_keycode {
+                wayland_repeat_active = false;
+            }
+            dispatch_wayland_key(xkb_keycode, PressState.Up);
+        }
+    }
+
+    on_wayland_keyboard_modifiers(void* data, wl_keyboard* keyboard, u32 serial, u32 mods_depressed, u32 mods_latched, u32 mods_locked, u32 group) {
+        if wayland_xkb_state == null return;
+
+        xkb_state_update_mask(wayland_xkb_state, mods_depressed, mods_latched, mods_locked, 0, 0, group);
+
+        mod_code: ModCode;
+        if xkb_state_mod_name_is_active(wayland_xkb_state, XKB_MOD_NAME_SHIFT.data, xkb_state_component.XKB_STATE_MODS_EFFECTIVE) > 0 {
+            mod_code |= ModCode.Shift;
+        }
+        if xkb_state_mod_name_is_active(wayland_xkb_state, XKB_MOD_NAME_CTRL.data, xkb_state_component.XKB_STATE_MODS_EFFECTIVE) > 0 {
+            mod_code |= ModCode.Control;
+        }
+        if xkb_state_mod_name_is_active(wayland_xkb_state, XKB_MOD_NAME_ALT.data, xkb_state_component.XKB_STATE_MODS_EFFECTIVE) > 0 {
+            mod_code |= ModCode.Alt;
+        }
+        wayland_current_mod_code = mod_code;
+    }
+
+    on_wayland_keyboard_repeat_info(void* data, wl_keyboard* keyboard, s32 rate, s32 delay) {
+        wayland_repeat_rate = rate;
+        wayland_repeat_delay = delay;
+    }
+
+    dispatch_wayland_key(u32 xkb_keycode, PressState state) {
+        if wayland_xkb_state == null return;
+
+        keysym: u32 = XKB_KEYSYM_NO_SYMBOL;
+        if wayland_xkb_keymap {
+            layout := xkb_state_key_get_layout(wayland_xkb_state, xkb_keycode);
+            symbols: u32*;
+            symbol_count := xkb_keymap_key_get_syms_by_level(wayland_xkb_keymap, xkb_keycode, layout, 0, &symbols);
+            if symbol_count > 0 && symbols != null {
+                keysym = symbols[0];
+            }
+            else {
+                keysym = xkb_state_key_get_one_sym(wayland_xkb_state, xkb_keycode);
+            }
+        }
+        else {
+            keysym = xkb_state_key_get_one_sym(wayland_xkb_state, xkb_keycode);
+        }
+
+        key_code, mod_code := convert_codes(cast(u64, keysym), wayland_current_mod_code);
+
+        character_buffer: CArray<u8>[64];
+        character_string: string;
+        if state & PressState.Down {
+            character_length := xkb_state_key_get_utf8(wayland_xkb_state, xkb_keycode, &character_buffer, cast(u64, character_buffer.length));
+            if character_length > 0 {
+                if character_length >= character_buffer.length {
+                    overflow_buffer: u8* = temp_allocate(cast(u64, character_length + 1));
+                    character_length = xkb_state_key_get_utf8(wayland_xkb_state, xkb_keycode, overflow_buffer, cast(u64, character_length + 1));
+                    if character_length > 0 {
+                        character_string = { length = character_length; data = overflow_buffer; }
+                    }
+                }
+                else {
+                    character_string = { length = character_length; data = &character_buffer; }
+                }
+            }
+        }
+
+        handle_key_event(state, key_code, mod_code, character_string);
+    }
+
+    on_wayland_pointer_enter(void* data, wl_pointer* pointer, u32 serial, wl_surface* surface, s32 surface_x, s32 surface_y) {
+        wayland_last_input_serial = serial;
+        wayland_pointer_x = wl_fixed_to_double(surface_x);
+        wayland_pointer_y = wl_fixed_to_double(surface_y);
+    }
+
+    on_wayland_pointer_leave(void* data, wl_pointer* pointer, u32 serial, wl_surface* surface) {}
+
+    on_wayland_pointer_motion(void* data, wl_pointer* pointer, u32 time, s32 surface_x, s32 surface_y) {
+        wayland_pointer_x = wl_fixed_to_double(surface_x);
+        wayland_pointer_y = wl_fixed_to_double(surface_y);
+    }
+
+    on_wayland_pointer_button(void* data, wl_pointer* pointer, u32 serial, u32 time, u32 button, u32 state) {
+        wayland_last_input_serial = serial;
+
+        press_state := PressState.Up;
+        if state == cast(u32, wl_pointer_button_state.WL_POINTER_BUTTON_STATE_PRESSED) {
+            press_state = PressState.Down;
+        }
+
+        mouse_button: MouseButton;
+        switch button {
+            case LINUX_BTN_LEFT;   mouse_button = MouseButton.Left;
+            case LINUX_BTN_MIDDLE; mouse_button = MouseButton.Middle;
+            case LINUX_BTN_RIGHT;  mouse_button = MouseButton.Right;
+            case LINUX_BTN_SIDE;   mouse_button = MouseButton.Button4;
+            case LINUX_BTN_EXTRA;  mouse_button = MouseButton.Button5;
+            default; return;
+        }
+
+        x, y := convert_coordinates(cast(int, wayland_pointer_x), cast(int, wayland_pointer_y));
+        handle_mouse_button(press_state, mouse_button, wayland_current_mod_code, x, y);
+    }
+
+    on_wayland_pointer_axis(void* data, wl_pointer* pointer, u32 time, u32 axis, s32 value) {
+        if value == 0 return;
+
+        if axis == cast(u32, wl_pointer_axis.WL_POINTER_AXIS_VERTICAL_SCROLL) {
+            if value < 0 {
+                handle_mouse_scroll(ScrollDirection.Up, wayland_current_mod_code);
+            }
+            else {
+                handle_mouse_scroll(ScrollDirection.Down, wayland_current_mod_code);
+            }
+        }
+        else if axis == cast(u32, wl_pointer_axis.WL_POINTER_AXIS_HORIZONTAL_SCROLL) {
+            if value < 0 {
+                handle_mouse_scroll(ScrollDirection.Left, wayland_current_mod_code);
+            }
+            else {
+                handle_mouse_scroll(ScrollDirection.Right, wayland_current_mod_code);
+            }
+        }
+    }
+
+    on_wayland_pointer_frame(void* data, wl_pointer* pointer) {}
+    on_wayland_pointer_axis_source(void* data, wl_pointer* pointer, u32 axis_source) {}
+    on_wayland_pointer_axis_stop(void* data, wl_pointer* pointer, u32 time, u32 axis) {}
+    on_wayland_pointer_axis_discrete(void* data, wl_pointer* pointer, u32 axis, s32 discrete) {}
+    on_wayland_pointer_axis_value120(void* data, wl_pointer* pointer, u32 axis, s32 value120) {}
+    on_wayland_pointer_axis_relative_direction(void* data, wl_pointer* pointer, u32 axis, u32 direction) {}
+
+    on_wayland_data_device_data_offer(void* data, wl_data_device* data_device, wl_data_offer* id) {
+        wayland_pending_offer = id;
+        wayland_pending_offer_mime = empty_string;
+        if id {
+            wl_data_offer_add_listener(id, &wayland_data_offer_listener, null);
+        }
+    }
+
+    on_wayland_data_device_enter(void* data, wl_data_device* data_device, u32 serial, wl_surface* surface, s32 x, s32 y, wl_data_offer* id) {}
+    on_wayland_data_device_leave(void* data, wl_data_device* data_device) {}
+    on_wayland_data_device_motion(void* data, wl_data_device* data_device, u32 time, s32 x, s32 y) {}
+    on_wayland_data_device_drop(void* data, wl_data_device* data_device) {}
+
+    on_wayland_data_device_selection(void* data, wl_data_device* data_device, wl_data_offer* id) {
+        if wayland_selection_offer != null && wayland_selection_offer != id {
+            wl_data_offer_destroy(wayland_selection_offer);
+        }
+        wayland_selection_offer = id;
+        wayland_selection_mime = empty_string;
+
+        if id == null return;
+
+        if id == wayland_pending_offer {
+            wayland_selection_mime = wayland_pending_offer_mime;
+            wayland_pending_offer = null;
+            wayland_pending_offer_mime = empty_string;
+        }
+
+        if !wayland_owns_selection && wayland_selection_mime.length > 0 && thread_count > 0 {
+            request_wayland_clipboard_read(id, wayland_selection_mime);
+        }
+    }
+
+    on_wayland_data_offer_offer(void* data, wl_data_offer* data_offer, u8* mime_type_pointer) {
+        if data_offer != wayland_pending_offer return;
+
+        mime_type := convert_c_string(mime_type_pointer);
+        if mime_type == "text/plain;charset=utf-8" {
+            wayland_pending_offer_mime = "text/plain;charset=utf-8";
+        }
+        else if mime_type == "UTF8_STRING" && wayland_pending_offer_mime != "text/plain;charset=utf-8" {
+            wayland_pending_offer_mime = "UTF8_STRING";
+        }
+        else if mime_type == "text/plain" && wayland_pending_offer_mime.length == 0 {
+            wayland_pending_offer_mime = "text/plain";
+        }
+    }
+
+    on_wayland_data_offer_source_actions(void* data, wl_data_offer* data_offer, u32 source_actions) {}
+    on_wayland_data_offer_action(void* data, wl_data_offer* data_offer, u32 dnd_action) {}
+
+    on_wayland_data_source_target(void* data, wl_data_source* data_source, u8* mime_type) {}
+
+    on_wayland_data_source_send(void* data, wl_data_source* data_source, u8* mime_type, s32 fd) {
+        if clipboard.value.length > 0 && clipboard.value.data != null {
+            bytes_written: u64 = 0;
+            while bytes_written < cast(u64, clipboard.value.length) {
+                result := write(fd, clipboard.value.data + bytes_written, cast(u64, clipboard.value.length) - bytes_written);
+                if result <= 0 break;
+                bytes_written += cast(u64, result);
+            }
+        }
+        close(fd);
+    }
+
+    on_wayland_data_source_cancelled(void* data, wl_data_source* data_source) {
+        if wayland_data_source == data_source {
+            wayland_data_source = null;
+            wayland_owns_selection = false;
+        }
+        wl_data_source_destroy(data_source);
+    }
+
+    on_wayland_data_source_dnd_drop_performed(void* data, wl_data_source* data_source) {}
+    on_wayland_data_source_dnd_finished(void* data, wl_data_source* data_source) {}
+    on_wayland_data_source_action(void* data, wl_data_source* data_source, u32 dnd_action) {}
+
+    request_wayland_clipboard_read(wl_data_offer* offer, string mime_type) {
+        pipes: Array<int>[2];
+        if pipe(pipes.data) != 0 return;
+
+        wl_data_offer_receive(offer, mime_type.data, pipes[1]);
+        wl_display_flush(window.wl_display);
+        close(pipes[1]);
+
+        job_data: JobData;
+        job_data.int = pipes[0];
+        queue_work(read_wayland_clipboard_job, job_data);
+    }
+
+    read_wayland_clipboard_job(int thread_index, JobData job_data) {
+        read_pipe := job_data.int;
+        defer close(read_pipe);
+
+        capacity: u64 = 4096;
+        length: u64 = 0;
+        clipboard_buffer: u8* = allocate(capacity);
+        if clipboard_buffer == null return;
+
+        while true {
+            if length == capacity {
+                new_capacity := capacity * 2;
+                clipboard_buffer = reallocate(clipboard_buffer, capacity, new_capacity);
+                if clipboard_buffer == null return;
+                capacity = new_capacity;
+            }
+
+            bytes_read := read(read_pipe, clipboard_buffer + length, capacity - length);
+            if bytes_read <= 0 break;
+            length += cast(u64, bytes_read);
+        }
+
+        if length > 0 {
+            clipboard_string: string = { length = cast(s64, length); data = clipboard_buffer; }
+            if clipboard_string != clipboard.value {
+                set_clipboard(clipboard_string);
+            }
+            else {
+                free_allocation(clipboard_buffer);
+            }
+        }
+        else {
+            free_allocation(clipboard_buffer);
+        }
+    }
+
+    // ==================== X11 ====================
+
+    UTF8_STRING: s64;
+    TARGETS: s64;
+    XSEL_DATA: s64;
+    xfd: u64;
+    xim: XIM*;
+    xic: XIC*;
+
+    XIMPreeditNothing: u64 = 0x0008; #const
+    XIMStatusNothing: u64  = 0x0400; #const
+    XBufferOverflow: s32   = -1; #const
+    XLookupChars: s32      = 2; #const
+    XLookupBoth: s32       = 4; #const
+
+    init_x11_display() {
         XInitThreads();
         window.handle = XOpenDisplay(null);
 
@@ -81,21 +1168,8 @@ init_display() {
             fd_listen_count = xfd + 1;
         }
     }
-    else #if os == OS.Windows {
-        SetProcessDPIAware();
-        display_width = GetSystemMetrics(0 /* SM_CXSCREEN */);
-        display_height = GetSystemMetrics(1 /* SM_CYSCREEN */);
-    }
-}
 
-create_window() {
-    #if os == OS.Linux {
-        if linux_window_backend == LinuxWindowBackend.Wayland {
-            create_wayland_window();
-            log("Opened Wayland window of size %x% with handle %\n", settings.window_width, settings.window_height, window.handle);
-            return;
-        }
-
+    create_x11_window() {
         screen := XDefaultScreen(window.handle);
 
         vis: XVisualInfo;
@@ -175,46 +1249,8 @@ create_window() {
 
         XMapRaised(window.handle, window.window);
     }
-    else #if os == OS.Windows {
-        hinstance := GetModuleHandleA(null);
-        wide_app_name := utf8_to_utf16_temp(application_name);
-        wide_icon_name := utf8_to_utf16_temp("editor");
-        window_class: WNDCLASSEXW = {
-            cbSize = size_of(WNDCLASSEXW);
-            style = WindowClassStyle.CS_VREDRAW | WindowClassStyle.CS_HREDRAW;
-            lpfnWndProc = handle_window_inputs;
-            hInstance = hinstance;
-            hIcon = LoadIconW(hinstance, wide_icon_name);
-            hCursor = LoadCursorW(null, 32512);
-            lpszClassName = wide_app_name;
-        }
-        RegisterClassExW(&window_class);
 
-        window.handle = CreateWindowExW(ExtendedWindowStyle.WS_EX_LAYERED, wide_app_name, wide_app_name, WindowStyle.WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, settings.window_width, settings.window_height, null, null, hinstance, null);
-        ShowWindow(window.handle, WindowShow.SW_NORMAL);
-
-        margins: MARGINS = {
-            cxLeftWidth = -1;
-            cxRightWidth = -1;
-            cyTopHeight = -1;
-            cyBottomHeight = -1;
-        }
-        DwmExtendFrameIntoClientArea(window.handle, &margins);
-        transparency := cast(u8, clamp(settings.background_transparency, 0.0, 1.0) * 255);
-        SetLayeredWindowAttributes(window.handle, 0x0, transparency, 2);
-    }
-
-    log("Opened window of size %x% with handle %\n", settings.window_width, settings.window_height, window.handle);
-}
-
-close_window() {
-    #if os == OS.Linux {
-        if linux_window_backend == LinuxWindowBackend.Wayland {
-            close_wayland_window();
-            log("Wayland window % closed\n", window.handle);
-            return;
-        }
-
+    close_x11_window() {
         if xic {
             XDestroyIC(xic);
             xic = null;
@@ -227,22 +1263,8 @@ close_window() {
         XDestroyWindow(window.handle, window.window);
         // XCloseDisplay(window.handle);
     }
-    else #if os == OS.Windows {
-        CloseWindow(window.handle);
-    }
 
-    log("Window % closed\n", window.handle);
-}
-
-
-// Poll new events from the window and dispatch the necessary event handlers
-handle_inputs() {
-    #if os == OS.Linux {
-        if linux_window_backend == LinuxWindowBackend.Wayland {
-            handle_wayland_inputs();
-            return;
-        }
-
+    handle_x11_inputs() {
         next_key_is_held := false;
         event: XEvent;
 
@@ -259,8 +1281,8 @@ handle_inputs() {
             select(fd_listen_count, &fd_set, null, null, &timeout);
 
             if is_fd_set(&fd_set, window_update_read_pipe) {
-                buf: CArray<u8>[100];
-                read(window_update_read_pipe, &buf, buf.length);
+                buffer: CArray<u8>[100];
+                read(window_update_read_pipe, &buffer, buffer.length);
             }
         }
 
@@ -434,7 +1456,71 @@ handle_inputs() {
             }
         }
     }
-    else #if os == OS.Windows {
+
+    float, float get_x11_cursor_position() {
+        root_x, root_y, win_x, win_y: s32;
+        mask: u32;
+        return_window: u64;
+        XQueryPointer(window.handle, window.window, &return_window, &return_window, &root_x, &root_y, &win_x, &win_y, &mask);
+        return convert_coordinates(win_x, win_y);
+    }
+
+    ModCode convert_modcode(ModState mod) {
+        mod_code: ModCode;
+
+        if mod & ModState.ShiftMask   mod_code |= ModCode.Shift;
+        if mod & ModState.ControlMask mod_code |= ModCode.Control;
+        if mod & ModState.Mod1Mask    mod_code |= ModCode.Alt;
+
+        return mod_code;
+    }
+}
+else #if os == OS.Windows {
+    // ==================== Win32 ====================
+
+    ignore_next_wm_char := false;
+    pending_high_surrogate: u32 = 0;
+
+    init_win32_display() {
+        SetProcessDPIAware();
+        display_width = GetSystemMetrics(0 /* SM_CXSCREEN */);
+        display_height = GetSystemMetrics(1 /* SM_CYSCREEN */);
+    }
+
+    create_win32_window() {
+        hinstance := GetModuleHandleA(null);
+        wide_app_name := utf8_to_utf16_temp(application_name);
+        wide_icon_name := utf8_to_utf16_temp("editor");
+        window_class: WNDCLASSEXW = {
+            cbSize = size_of(WNDCLASSEXW);
+            style = WindowClassStyle.CS_VREDRAW | WindowClassStyle.CS_HREDRAW;
+            lpfnWndProc = handle_window_inputs;
+            hInstance = hinstance;
+            hIcon = LoadIconW(hinstance, wide_icon_name);
+            hCursor = LoadCursorW(null, 32512);
+            lpszClassName = wide_app_name;
+        }
+        RegisterClassExW(&window_class);
+
+        window.handle = CreateWindowExW(ExtendedWindowStyle.WS_EX_LAYERED, wide_app_name, wide_app_name, WindowStyle.WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, settings.window_width, settings.window_height, null, null, hinstance, null);
+        ShowWindow(window.handle, WindowShow.SW_NORMAL);
+
+        margins: MARGINS = {
+            cxLeftWidth = -1;
+            cxRightWidth = -1;
+            cyTopHeight = -1;
+            cyBottomHeight = -1;
+        }
+        DwmExtendFrameIntoClientArea(window.handle, &margins);
+        transparency := cast(u8, clamp(settings.background_transparency, 0.0, 1.0) * 255);
+        SetLayeredWindowAttributes(window.handle, 0x0, transparency, 2);
+    }
+
+    close_win32_window() {
+        CloseWindow(window.handle);
+    }
+
+    handle_win32_inputs() {
         message: MSG;
 
         WaitMessage();
@@ -449,951 +1535,13 @@ handle_inputs() {
             DispatchMessageW(&message);
         }
     }
-}
 
-trigger_window_update() {
-    #if os == OS.Linux {
-        ping: u8 = 1;
-        write(window_update_write_pipe, &ping, 1);
-    }
-    #if os == OS.Windows {
-        SendNotifyMessageW(window.handle, MessageType.WM_USER, 0, 0);
-    }
-}
-
-float, float get_cursor_position() {
-    x, y: float;
-    #if os == OS.Linux {
-        if linux_window_backend == LinuxWindowBackend.Wayland {
-            x, y = convert_coordinates(cast(int, wayland_pointer_x), cast(int, wayland_pointer_y));
-        }
-        else {
-            root_x, root_y, win_x, win_y: s32;
-            mask: u32;
-            return_window: u64;
-            XQueryPointer(window.handle, window.window, &return_window, &return_window, &root_x, &root_y, &win_x, &win_y, &mask);
-            x, y = convert_coordinates(win_x, win_y);
-        }
-    }
-    else #if os == OS.Windows {
+    float, float get_win32_cursor_position() {
         point: POINT;
         GetCursorPos(&point);
-        x, y = convert_coordinates(point.x, point.y);
+        return convert_coordinates(point.x, point.y);
     }
 
-    return x, y;
-}
-
-#if os == OS.Linux {
-    CLIPBOARD: s64;
-
-    set_wayland_clipboard_selection() {
-        if wayland_data_device_manager == null || wayland_data_device == null return;
-
-        if wayland_data_source != null {
-            wl_data_source_destroy(wayland_data_source);
-            wayland_data_source = null;
-        }
-
-        wayland_data_source = wl_data_device_manager_create_data_source(wayland_data_device_manager);
-        if wayland_data_source == null return;
-
-        wl_data_source_add_listener(wayland_data_source, &wayland_data_source_listener, null);
-        utf8_mime := "text/plain;charset=utf-8"; #const
-        utf8_string_mime := "UTF8_STRING"; #const
-        plain_mime := "text/plain"; #const
-        wl_data_source_offer(wayland_data_source, utf8_mime.data);
-        wl_data_source_offer(wayland_data_source, utf8_string_mime.data);
-        wl_data_source_offer(wayland_data_source, plain_mime.data);
-
-        wayland_owns_selection = true;
-        wl_data_device_set_selection(wayland_data_device, wayland_data_source, wayland_last_input_serial);
-        wl_display_flush(window.wl_display);
-    }
-
-    init_wayland_clipboard() {
-        if wayland_selection_offer != null && wayland_selection_mime.length > 0 && !wayland_owns_selection {
-            request_wayland_clipboard_read(wayland_selection_offer, wayland_selection_mime);
-        }
-    }
-}
-
-#private
-
-#if os == OS.Linux {
-    UTF8_STRING: s64;
-    TARGETS: s64;
-    XSEL_DATA: s64;
-    xfd: u64;
-    xim: XIM*;
-    xic: XIC*;
-    window_update_read_pipe: int;
-    window_update_write_pipe: int;
-    fd_listen_count: int;
-
-    XIMPreeditNothing: u64 = 0x0008; #const
-    XIMStatusNothing: u64  = 0x0400; #const
-    XBufferOverflow: s32   = -1; #const
-    XLookupChars: s32      = 2; #const
-    XLookupBoth: s32       = 4; #const
-
-    struct BitmapHeader {
-        magic: u16;
-        size1: u16;
-        size2: u16;
-        reserved0: u16;
-        reserved1: u16;
-        offset1: u16;
-        offset2: u16;
-        header1: u16;
-        header2: u16;
-        width1: u16;
-        width2: u16;
-        height1: u16;
-        height2: u16;
-    }
-}
-
-resize_window(u32 width, u32 height) {
-    settings = { window_width = width; window_height = height; }
-    handle_window_resize();
-}
-
-float, float convert_coordinates(int x, int y) {
-    width_scale := cast(float, settings.window_width / 2);
-    x_pos := (x - width_scale) / width_scale;
-
-    height_scale := cast(float, settings.window_height / 2);
-    y_pos := (height_scale - y) / height_scale;
-
-    return x_pos, y_pos;
-}
-
-#if os == OS.Linux {
-    #import X11
-    #import wayland
-    #import xkbcommon
-
-    wayland_registry: wl_registry*;
-    wayland_compositor: wl_compositor*;
-    wayland_xdg_wm_base: xdg_wm_base*;
-    wayland_xdg_surface: xdg_surface*;
-    wayland_xdg_toplevel: xdg_toplevel*;
-    wayland_decoration_manager: zxdg_decoration_manager_v1*;
-    wayland_toplevel_decoration: zxdg_toplevel_decoration_v1*;
-    wayland_seat: wl_seat*;
-    wayland_keyboard: wl_keyboard*;
-    wayland_pointer: wl_pointer*;
-    wayland_output: wl_output*;
-    wayland_data_device_manager: wl_data_device_manager*;
-    wayland_data_device: wl_data_device*;
-    wayland_data_source: wl_data_source*;
-    wayland_pending_offer: wl_data_offer*;
-    wayland_selection_offer: wl_data_offer*;
-
-    wayland_xkb_context: xkb_context*;
-    wayland_xkb_keymap: xkb_keymap*;
-    wayland_xkb_state: xkb_state*;
-
-    wayland_fd: int;
-    wayland_configured := false;
-    wayland_pending_width: s32;
-    wayland_pending_height: s32;
-    wayland_pointer_x: float64;
-    wayland_pointer_y: float64;
-    wayland_current_mod_code: ModCode;
-    wayland_last_input_serial: u32;
-
-    wayland_repeat_rate: s32 = 25;
-    wayland_repeat_delay: s32 = 600;
-    wayland_repeat_active := false;
-    wayland_repeat_keycode: u32;
-    wayland_repeat_next_time: u64;
-
-    wayland_owns_selection := false;
-    wayland_pending_offer_mime: string;
-    wayland_selection_mime: string;
-
-    wayland_registry_listener: wl_registry_listener;
-    wayland_xdg_wm_base_listener: xdg_wm_base_listener;
-    wayland_xdg_surface_listener: xdg_surface_listener;
-    wayland_xdg_toplevel_listener: xdg_toplevel_listener;
-    wayland_seat_listener: wl_seat_listener;
-    wayland_keyboard_listener: wl_keyboard_listener;
-    wayland_pointer_listener: wl_pointer_listener;
-    wayland_output_listener: wl_output_listener;
-    wayland_data_device_listener: wl_data_device_listener;
-    wayland_data_source_listener: wl_data_source_listener;
-    wayland_data_offer_listener: wl_data_offer_listener;
-
-    LINUX_BTN_LEFT: u32   = 0x110; #const
-    LINUX_BTN_RIGHT: u32  = 0x111; #const
-    LINUX_BTN_MIDDLE: u32 = 0x112; #const
-    LINUX_BTN_SIDE: u32   = 0x113; #const
-    LINUX_BTN_EXTRA: u32  = 0x114; #const
-
-    init_wayland_display() {
-        wayland_registry_listener = {
-            global = on_wayland_registry_global;
-            global_remove = on_wayland_registry_global_remove;
-        }
-        wayland_xdg_wm_base_listener = {
-            ping = on_wayland_xdg_wm_base_ping;
-        }
-        wayland_xdg_surface_listener = {
-            configure = on_wayland_xdg_surface_configure;
-        }
-        wayland_xdg_toplevel_listener = {
-            configure = on_wayland_xdg_toplevel_configure;
-            close = on_wayland_xdg_toplevel_close;
-            configure_bounds = on_wayland_xdg_toplevel_configure_bounds;
-            wm_capabilities = on_wayland_xdg_toplevel_wm_capabilities;
-        }
-        wayland_seat_listener = {
-            capabilities = on_wayland_seat_capabilities;
-            name = on_wayland_seat_name;
-        }
-        wayland_keyboard_listener = {
-            keymap = on_wayland_keyboard_keymap;
-            enter = on_wayland_keyboard_enter;
-            leave = on_wayland_keyboard_leave;
-            key = on_wayland_keyboard_key;
-            modifiers = on_wayland_keyboard_modifiers;
-            repeat_info = on_wayland_keyboard_repeat_info;
-        }
-        wayland_pointer_listener = {
-            enter = on_wayland_pointer_enter;
-            leave = on_wayland_pointer_leave;
-            motion = on_wayland_pointer_motion;
-            button = on_wayland_pointer_button;
-            axis = on_wayland_pointer_axis;
-            frame = on_wayland_pointer_frame;
-            axis_source = on_wayland_pointer_axis_source;
-            axis_stop = on_wayland_pointer_axis_stop;
-            axis_discrete = on_wayland_pointer_axis_discrete;
-            axis_value120 = on_wayland_pointer_axis_value120;
-            axis_relative_direction = on_wayland_pointer_axis_relative_direction;
-        }
-        wayland_output_listener = {
-            geometry = on_wayland_output_geometry;
-            mode = on_wayland_output_mode;
-            done = on_wayland_output_done;
-            scale = on_wayland_output_scale;
-            name = on_wayland_output_name;
-            description = on_wayland_output_description;
-        }
-        wayland_data_device_listener = {
-            data_offer = on_wayland_data_device_data_offer;
-            enter = on_wayland_data_device_enter;
-            leave = on_wayland_data_device_leave;
-            motion = on_wayland_data_device_motion;
-            drop = on_wayland_data_device_drop;
-            selection = on_wayland_data_device_selection;
-        }
-        wayland_data_source_listener = {
-            target = on_wayland_data_source_target;
-            send = on_wayland_data_source_send;
-            cancelled = on_wayland_data_source_cancelled;
-            dnd_drop_performed = on_wayland_data_source_dnd_drop_performed;
-            dnd_finished = on_wayland_data_source_dnd_finished;
-            action = on_wayland_data_source_action;
-        }
-        wayland_data_offer_listener = {
-            offer = on_wayland_data_offer_offer;
-            source_actions = on_wayland_data_offer_source_actions;
-            action = on_wayland_data_offer_action;
-        }
-
-        wayland_xkb_context = xkb_context_new(xkb_context_flags.XKB_CONTEXT_NO_FLAGS);
-
-        wayland_registry = wl_display_get_registry(window.wl_display);
-        wl_registry_add_listener(wayland_registry, &wayland_registry_listener, null);
-        wl_display_roundtrip(window.wl_display);
-
-        if wayland_data_device_manager != null && wayland_seat != null {
-            wayland_data_device = wl_data_device_manager_get_data_device(wayland_data_device_manager, wayland_seat);
-            wl_data_device_add_listener(wayland_data_device, &wayland_data_device_listener, null);
-        }
-
-        wl_display_roundtrip(window.wl_display);
-
-        if display_width == 0 || display_height == 0 {
-            display_width = 1920;
-            display_height = 1080;
-        }
-
-        wayland_fd = wl_display_get_fd(window.wl_display);
-        if window_update_read_pipe > wayland_fd {
-            fd_listen_count = window_update_read_pipe + 1;
-        }
-        else {
-            fd_listen_count = wayland_fd + 1;
-        }
-    }
-
-    create_wayland_window() {
-        if wayland_compositor == null || wayland_xdg_wm_base == null {
-            log("Wayland compositor or xdg_wm_base not available\n");
-            exit_program(1);
-        }
-
-        window.wl_surface = wl_compositor_create_surface(wayland_compositor);
-        wayland_xdg_surface = xdg_wm_base_get_xdg_surface(wayland_xdg_wm_base, window.wl_surface);
-        xdg_surface_add_listener(wayland_xdg_surface, &wayland_xdg_surface_listener, null);
-
-        wayland_xdg_toplevel = xdg_surface_get_toplevel(wayland_xdg_surface);
-        xdg_toplevel_add_listener(wayland_xdg_toplevel, &wayland_xdg_toplevel_listener, null);
-
-        xdg_toplevel_set_title(wayland_xdg_toplevel, application_name.data);
-        xdg_toplevel_set_app_id(wayland_xdg_toplevel, application_name.data);
-
-        if wayland_decoration_manager != null {
-            wayland_toplevel_decoration = zxdg_decoration_manager_v1_get_toplevel_decoration(wayland_decoration_manager, wayland_xdg_toplevel);
-            if wayland_toplevel_decoration != null {
-                zxdg_toplevel_decoration_v1_set_mode(wayland_toplevel_decoration, zxdg_toplevel_decoration_v1_mode.ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
-            }
-        }
-
-        wl_surface_commit(window.wl_surface);
-        wl_display_roundtrip(window.wl_display);
-    }
-
-    close_wayland_window() {
-        if wayland_toplevel_decoration != null {
-            zxdg_toplevel_decoration_v1_destroy(wayland_toplevel_decoration);
-            wayland_toplevel_decoration = null;
-        }
-        if wayland_decoration_manager != null {
-            zxdg_decoration_manager_v1_destroy(wayland_decoration_manager);
-            wayland_decoration_manager = null;
-        }
-        if wayland_xdg_toplevel != null {
-            xdg_toplevel_destroy(wayland_xdg_toplevel);
-            wayland_xdg_toplevel = null;
-        }
-        if wayland_xdg_surface != null {
-            xdg_surface_destroy(wayland_xdg_surface);
-            wayland_xdg_surface = null;
-        }
-        if window.wl_surface != null {
-            wl_surface_destroy(window.wl_surface);
-            window.wl_surface = null;
-        }
-        if wayland_data_source != null {
-            wl_data_source_destroy(wayland_data_source);
-            wayland_data_source = null;
-        }
-        if wayland_selection_offer != null {
-            wl_data_offer_destroy(wayland_selection_offer);
-            wayland_selection_offer = null;
-        }
-        if wayland_data_device != null {
-            wl_data_device_destroy(wayland_data_device);
-            wayland_data_device = null;
-        }
-        if wayland_data_device_manager != null {
-            wl_data_device_manager_destroy(wayland_data_device_manager);
-            wayland_data_device_manager = null;
-        }
-        if wayland_keyboard != null {
-            wl_keyboard_destroy(wayland_keyboard);
-            wayland_keyboard = null;
-        }
-        if wayland_pointer != null {
-            wl_pointer_destroy(wayland_pointer);
-            wayland_pointer = null;
-        }
-        if wayland_seat != null {
-            wl_seat_destroy(wayland_seat);
-            wayland_seat = null;
-        }
-        if wayland_output != null {
-            wl_output_destroy(wayland_output);
-            wayland_output = null;
-        }
-        if wayland_xdg_wm_base != null {
-            xdg_wm_base_destroy(wayland_xdg_wm_base);
-            wayland_xdg_wm_base = null;
-        }
-        if wayland_compositor != null {
-            wl_compositor_destroy(wayland_compositor);
-            wayland_compositor = null;
-        }
-        if wayland_registry != null {
-            wl_registry_destroy(wayland_registry);
-            wayland_registry = null;
-        }
-        if wayland_xkb_state != null {
-            xkb_state_unref(wayland_xkb_state);
-            wayland_xkb_state = null;
-        }
-        if wayland_xkb_keymap != null {
-            xkb_keymap_unref(wayland_xkb_keymap);
-            wayland_xkb_keymap = null;
-        }
-        if wayland_xkb_context != null {
-            xkb_context_unref(wayland_xkb_context);
-            wayland_xkb_context = null;
-        }
-        if window.wl_display != null {
-            wl_display_disconnect(window.wl_display);
-            window.wl_display = null;
-        }
-    }
-
-    handle_wayland_inputs() {
-        while wl_display_prepare_read(window.wl_display) != 0 {
-            wl_display_dispatch_pending(window.wl_display);
-        }
-        wl_display_flush(window.wl_display);
-
-        fd_set: Fd_Set;
-        clear_fd_set(&fd_set);
-        set_fd_set(&fd_set, wayland_fd);
-        set_fd_set(&fd_set, window_update_read_pipe);
-
-        timeout: Timeval = { tv_sec = 10; }
-        if wayland_repeat_active && wayland_repeat_rate > 0 {
-            now := get_performance_counter();
-            if now >= wayland_repeat_next_time {
-                timeout = { tv_sec = 0; tv_usec = 0; }
-            }
-            else {
-                frequency := get_performance_frequency();
-                remaining_ticks := wayland_repeat_next_time - now;
-                remaining_microseconds := (remaining_ticks * 1000000) / frequency;
-                timeout = {
-                    tv_sec = remaining_microseconds / 1000000;
-                    tv_usec = remaining_microseconds % 1000000;
-                }
-            }
-        }
-
-        ready := select(fd_listen_count, &fd_set, null, null, &timeout);
-
-        if ready > 0 && is_fd_set(&fd_set, wayland_fd) {
-            if wl_display_read_events(window.wl_display) < 0 {
-                signal_shutdown();
-                return;
-            }
-            wl_display_dispatch_pending(window.wl_display);
-        }
-        else {
-            wl_display_cancel_read(window.wl_display);
-        }
-
-        if ready > 0 && is_fd_set(&fd_set, window_update_read_pipe) {
-            buffer: CArray<u8>[100];
-            read(window_update_read_pipe, &buffer, buffer.length);
-        }
-
-        if wayland_repeat_active && wayland_repeat_rate > 0 {
-            now := get_performance_counter();
-            if now >= wayland_repeat_next_time {
-                dispatch_wayland_key(wayland_repeat_keycode, PressState.Down | PressState.Held);
-                interval_ticks := get_performance_frequency() / cast(u64, wayland_repeat_rate);
-                wayland_repeat_next_time = now + interval_ticks;
-            }
-        }
-    }
-
-    on_wayland_registry_global(void* data, wl_registry* registry, u32 name, u8* interface_name_pointer, u32 version) {
-        interface_name := convert_c_string(interface_name_pointer);
-        if interface_name == "wl_compositor" {
-            bind_version: u32 = 4;
-            if version < bind_version bind_version = version;
-            wayland_compositor = cast(wl_compositor*, wl_registry_bind(registry, name, &wl_compositor_interface, bind_version));
-        }
-        else if interface_name == "xdg_wm_base" {
-            bind_version: u32 = 1;
-            if version < bind_version bind_version = version;
-            wayland_xdg_wm_base = cast(xdg_wm_base*, wl_registry_bind(registry, name, &xdg_wm_base_interface, bind_version));
-            xdg_wm_base_add_listener(wayland_xdg_wm_base, &wayland_xdg_wm_base_listener, null);
-        }
-        else if interface_name == "zxdg_decoration_manager_v1" {
-            wayland_decoration_manager = cast(zxdg_decoration_manager_v1*, wl_registry_bind(registry, name, &zxdg_decoration_manager_v1_interface, 1));
-        }
-        else if interface_name == "wl_seat" && wayland_seat == null {
-            bind_version: u32 = 5;
-            if version < bind_version bind_version = version;
-            wayland_seat = cast(wl_seat*, wl_registry_bind(registry, name, &wl_seat_interface, bind_version));
-            wl_seat_add_listener(wayland_seat, &wayland_seat_listener, null);
-        }
-        else if interface_name == "wl_output" && wayland_output == null {
-            bind_version: u32 = 2;
-            if version < bind_version bind_version = version;
-            wayland_output = cast(wl_output*, wl_registry_bind(registry, name, &wl_output_interface, bind_version));
-            wl_output_add_listener(wayland_output, &wayland_output_listener, null);
-        }
-        else if interface_name == "wl_data_device_manager" && wayland_data_device_manager == null {
-            bind_version: u32 = 3;
-            if version < bind_version bind_version = version;
-            wayland_data_device_manager = cast(wl_data_device_manager*, wl_registry_bind(registry, name, &wl_data_device_manager_interface, bind_version));
-        }
-    }
-
-    on_wayland_registry_global_remove(void* data, wl_registry* registry, u32 name) {}
-
-    on_wayland_xdg_wm_base_ping(void* data, xdg_wm_base* wm_base, u32 serial) {
-        xdg_wm_base_pong(wm_base, serial);
-    }
-
-    on_wayland_xdg_surface_configure(void* data, xdg_surface* surface, u32 serial) {
-        xdg_surface_ack_configure(surface, serial);
-        wayland_configured = true;
-
-        if wayland_pending_width > 0 && wayland_pending_height > 0 {
-            new_width := cast(u32, wayland_pending_width);
-            new_height := cast(u32, wayland_pending_height);
-            if settings.window_width != new_width || settings.window_height != new_height {
-                resize_window(new_width, new_height);
-            }
-        }
-    }
-
-    on_wayland_xdg_toplevel_configure(void* data, xdg_toplevel* toplevel, s32 width, s32 height, wl_array* states) {
-        if width > 0  wayland_pending_width = width;
-        if height > 0 wayland_pending_height = height;
-    }
-
-    on_wayland_xdg_toplevel_close(void* data, xdg_toplevel* toplevel) {
-        signal_shutdown();
-    }
-
-    on_wayland_xdg_toplevel_configure_bounds(void* data, xdg_toplevel* toplevel, s32 width, s32 height) {}
-
-    on_wayland_xdg_toplevel_wm_capabilities(void* data, xdg_toplevel* toplevel, wl_array* capabilities) {}
-
-    on_wayland_output_geometry(void* data, wl_output* output, s32 x, s32 y, s32 physical_width, s32 physical_height, s32 subpixel, u8* make, u8* model, s32 transform) {}
-
-    on_wayland_output_mode(void* data, wl_output* output, u32 flags, s32 width, s32 height, s32 refresh) {
-        if (flags & cast(u32, wl_output_mode.WL_OUTPUT_MODE_CURRENT)) != 0 {
-            if width > 0 && height > 0 {
-                display_width = cast(u32, width);
-                display_height = cast(u32, height);
-            }
-        }
-    }
-
-    on_wayland_output_done(void* data, wl_output* output) {}
-    on_wayland_output_scale(void* data, wl_output* output, s32 factor) {}
-    on_wayland_output_name(void* data, wl_output* output, u8* name) {}
-    on_wayland_output_description(void* data, wl_output* output, u8* description) {}
-
-    on_wayland_seat_capabilities(void* data, wl_seat* seat, u32 capabilities) {
-        has_keyboard := (capabilities & cast(u32, wl_seat_capability.WL_SEAT_CAPABILITY_KEYBOARD)) != 0;
-        if has_keyboard && wayland_keyboard == null {
-            wayland_keyboard = wl_seat_get_keyboard(seat);
-            wl_keyboard_add_listener(wayland_keyboard, &wayland_keyboard_listener, null);
-        }
-        else if !has_keyboard && wayland_keyboard != null {
-            wl_keyboard_destroy(wayland_keyboard);
-            wayland_keyboard = null;
-            wayland_repeat_active = false;
-        }
-
-        has_pointer := (capabilities & cast(u32, wl_seat_capability.WL_SEAT_CAPABILITY_POINTER)) != 0;
-        if has_pointer && wayland_pointer == null {
-            wayland_pointer = wl_seat_get_pointer(seat);
-            wl_pointer_add_listener(wayland_pointer, &wayland_pointer_listener, null);
-        }
-        else if !has_pointer && wayland_pointer != null {
-            wl_pointer_destroy(wayland_pointer);
-            wayland_pointer = null;
-        }
-    }
-
-    on_wayland_seat_name(void* data, wl_seat* seat, u8* name) {}
-
-    on_wayland_keyboard_keymap(void* data, wl_keyboard* keyboard, u32 format, s32 fd, u32 size) {
-        defer close(fd);
-
-        if format != cast(u32, wl_keyboard_keymap_format.WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1) || wayland_xkb_context == null {
-            return;
-        }
-
-        mapped := mmap(null, cast(u64, size), Prot.PROT_READ, MmapFlags.MAP_PRIVATE, fd, 0);
-        if cast(s64, mapped) == -1 {
-            return;
-        }
-        defer munmap(mapped, cast(u64, size));
-
-        new_keymap := xkb_keymap_new_from_string(wayland_xkb_context, cast(u8*, mapped), xkb_keymap_format.XKB_KEYMAP_FORMAT_TEXT_V1, xkb_keymap_compile_flags.XKB_KEYMAP_COMPILE_NO_FLAGS);
-        if new_keymap == null return;
-
-        new_state := xkb_state_new(new_keymap);
-        if new_state == null {
-            xkb_keymap_unref(new_keymap);
-            return;
-        }
-
-        if wayland_xkb_state != null  xkb_state_unref(wayland_xkb_state);
-        if wayland_xkb_keymap != null xkb_keymap_unref(wayland_xkb_keymap);
-
-        wayland_xkb_keymap = new_keymap;
-        wayland_xkb_state = new_state;
-    }
-
-    on_wayland_keyboard_enter(void* data, wl_keyboard* keyboard, u32 serial, wl_surface* surface, wl_array* keys) {
-        wayland_last_input_serial = serial;
-    }
-
-    on_wayland_keyboard_leave(void* data, wl_keyboard* keyboard, u32 serial, wl_surface* surface) {
-        wayland_repeat_active = false;
-    }
-
-    on_wayland_keyboard_key(void* data, wl_keyboard* keyboard, u32 serial, u32 time, u32 key, u32 state) {
-        wayland_last_input_serial = serial;
-        xkb_keycode := key + 8;
-
-        if state == cast(u32, wl_keyboard_key_state.WL_KEYBOARD_KEY_STATE_PRESSED) {
-            dispatch_wayland_key(xkb_keycode, PressState.Down);
-
-            if wayland_repeat_rate > 0 && wayland_xkb_keymap != null && xkb_keymap_key_repeats(wayland_xkb_keymap, xkb_keycode) != 0 {
-                wayland_repeat_active = true;
-                wayland_repeat_keycode = xkb_keycode;
-                delay_ticks := (cast(u64, wayland_repeat_delay) * get_performance_frequency()) / 1000;
-                wayland_repeat_next_time = get_performance_counter() + delay_ticks;
-            }
-        }
-        else if state == cast(u32, wl_keyboard_key_state.WL_KEYBOARD_KEY_STATE_RELEASED) {
-            if wayland_repeat_active && wayland_repeat_keycode == xkb_keycode {
-                wayland_repeat_active = false;
-            }
-            dispatch_wayland_key(xkb_keycode, PressState.Up);
-        }
-    }
-
-    on_wayland_keyboard_modifiers(void* data, wl_keyboard* keyboard, u32 serial, u32 mods_depressed, u32 mods_latched, u32 mods_locked, u32 group) {
-        if wayland_xkb_state == null return;
-
-        xkb_state_update_mask(wayland_xkb_state, mods_depressed, mods_latched, mods_locked, 0, 0, group);
-
-        mod_code: ModCode;
-        if xkb_state_mod_name_is_active(wayland_xkb_state, XKB_MOD_NAME_SHIFT.data, xkb_state_component.XKB_STATE_MODS_EFFECTIVE) > 0 {
-            mod_code |= ModCode.Shift;
-        }
-        if xkb_state_mod_name_is_active(wayland_xkb_state, XKB_MOD_NAME_CTRL.data, xkb_state_component.XKB_STATE_MODS_EFFECTIVE) > 0 {
-            mod_code |= ModCode.Control;
-        }
-        if xkb_state_mod_name_is_active(wayland_xkb_state, XKB_MOD_NAME_ALT.data, xkb_state_component.XKB_STATE_MODS_EFFECTIVE) > 0 {
-            mod_code |= ModCode.Alt;
-        }
-        wayland_current_mod_code = mod_code;
-    }
-
-    on_wayland_keyboard_repeat_info(void* data, wl_keyboard* keyboard, s32 rate, s32 delay) {
-        wayland_repeat_rate = rate;
-        wayland_repeat_delay = delay;
-    }
-
-    dispatch_wayland_key(u32 xkb_keycode, PressState state) {
-        if wayland_xkb_state == null return;
-
-        keysym: u32 = XKB_KEYSYM_NO_SYMBOL;
-        if wayland_xkb_keymap != null {
-            layout := xkb_state_key_get_layout(wayland_xkb_state, xkb_keycode);
-            symbols: u32*;
-            symbol_count := xkb_keymap_key_get_syms_by_level(wayland_xkb_keymap, xkb_keycode, layout, 0, &symbols);
-            if symbol_count > 0 && symbols != null {
-                keysym = symbols[0];
-            }
-            else {
-                keysym = xkb_state_key_get_one_sym(wayland_xkb_state, xkb_keycode);
-            }
-        }
-        else {
-            keysym = xkb_state_key_get_one_sym(wayland_xkb_state, xkb_keycode);
-        }
-
-        key_code, mod_code := convert_codes(cast(u64, keysym), wayland_current_mod_code);
-
-        character_buffer: CArray<u8>[64];
-        character_string: string;
-        if state & PressState.Down {
-            character_length := xkb_state_key_get_utf8(wayland_xkb_state, xkb_keycode, &character_buffer, cast(u64, character_buffer.length));
-            if character_length > 0 {
-                if character_length >= character_buffer.length {
-                    overflow_buffer: u8* = temp_allocate(cast(u64, character_length + 1));
-                    character_length = xkb_state_key_get_utf8(wayland_xkb_state, xkb_keycode, overflow_buffer, cast(u64, character_length + 1));
-                    if character_length > 0 {
-                        character_string = { length = character_length; data = overflow_buffer; }
-                    }
-                }
-                else {
-                    character_string = { length = character_length; data = &character_buffer; }
-                }
-            }
-        }
-
-        handle_key_event(state, key_code, mod_code, character_string);
-    }
-
-    on_wayland_pointer_enter(void* data, wl_pointer* pointer, u32 serial, wl_surface* surface, s32 surface_x, s32 surface_y) {
-        wayland_last_input_serial = serial;
-        wayland_pointer_x = wl_fixed_to_double(surface_x);
-        wayland_pointer_y = wl_fixed_to_double(surface_y);
-    }
-
-    on_wayland_pointer_leave(void* data, wl_pointer* pointer, u32 serial, wl_surface* surface) {}
-
-    on_wayland_pointer_motion(void* data, wl_pointer* pointer, u32 time, s32 surface_x, s32 surface_y) {
-        wayland_pointer_x = wl_fixed_to_double(surface_x);
-        wayland_pointer_y = wl_fixed_to_double(surface_y);
-    }
-
-    on_wayland_pointer_button(void* data, wl_pointer* pointer, u32 serial, u32 time, u32 button, u32 state) {
-        wayland_last_input_serial = serial;
-
-        press_state := PressState.Up;
-        if state == cast(u32, wl_pointer_button_state.WL_POINTER_BUTTON_STATE_PRESSED) {
-            press_state = PressState.Down;
-        }
-
-        mouse_button: MouseButton;
-        switch button {
-            case LINUX_BTN_LEFT;   mouse_button = MouseButton.Left;
-            case LINUX_BTN_MIDDLE; mouse_button = MouseButton.Middle;
-            case LINUX_BTN_RIGHT;  mouse_button = MouseButton.Right;
-            case LINUX_BTN_SIDE;   mouse_button = MouseButton.Button4;
-            case LINUX_BTN_EXTRA;  mouse_button = MouseButton.Button5;
-            default; return;
-        }
-
-        x, y := convert_coordinates(cast(int, wayland_pointer_x), cast(int, wayland_pointer_y));
-        handle_mouse_button(press_state, mouse_button, wayland_current_mod_code, x, y);
-    }
-
-    on_wayland_pointer_axis(void* data, wl_pointer* pointer, u32 time, u32 axis, s32 value) {
-        if value == 0 return;
-
-        if axis == cast(u32, wl_pointer_axis.WL_POINTER_AXIS_VERTICAL_SCROLL) {
-            if value < 0 {
-                handle_mouse_scroll(ScrollDirection.Up, wayland_current_mod_code);
-            }
-            else {
-                handle_mouse_scroll(ScrollDirection.Down, wayland_current_mod_code);
-            }
-        }
-        else if axis == cast(u32, wl_pointer_axis.WL_POINTER_AXIS_HORIZONTAL_SCROLL) {
-            if value < 0 {
-                handle_mouse_scroll(ScrollDirection.Left, wayland_current_mod_code);
-            }
-            else {
-                handle_mouse_scroll(ScrollDirection.Right, wayland_current_mod_code);
-            }
-        }
-    }
-
-    on_wayland_pointer_frame(void* data, wl_pointer* pointer) {}
-    on_wayland_pointer_axis_source(void* data, wl_pointer* pointer, u32 axis_source) {}
-    on_wayland_pointer_axis_stop(void* data, wl_pointer* pointer, u32 time, u32 axis) {}
-    on_wayland_pointer_axis_discrete(void* data, wl_pointer* pointer, u32 axis, s32 discrete) {}
-    on_wayland_pointer_axis_value120(void* data, wl_pointer* pointer, u32 axis, s32 value120) {}
-    on_wayland_pointer_axis_relative_direction(void* data, wl_pointer* pointer, u32 axis, u32 direction) {}
-
-    on_wayland_data_device_data_offer(void* data, wl_data_device* data_device, wl_data_offer* id) {
-        wayland_pending_offer = id;
-        wayland_pending_offer_mime = empty_string;
-        if id != null {
-            wl_data_offer_add_listener(id, &wayland_data_offer_listener, null);
-        }
-    }
-
-    on_wayland_data_device_enter(void* data, wl_data_device* data_device, u32 serial, wl_surface* surface, s32 x, s32 y, wl_data_offer* id) {}
-    on_wayland_data_device_leave(void* data, wl_data_device* data_device) {}
-    on_wayland_data_device_motion(void* data, wl_data_device* data_device, u32 time, s32 x, s32 y) {}
-    on_wayland_data_device_drop(void* data, wl_data_device* data_device) {}
-
-    on_wayland_data_device_selection(void* data, wl_data_device* data_device, wl_data_offer* id) {
-        if wayland_selection_offer != null && wayland_selection_offer != id {
-            wl_data_offer_destroy(wayland_selection_offer);
-        }
-        wayland_selection_offer = id;
-        wayland_selection_mime = empty_string;
-
-        if id == null return;
-
-        if id == wayland_pending_offer {
-            wayland_selection_mime = wayland_pending_offer_mime;
-            wayland_pending_offer = null;
-            wayland_pending_offer_mime = empty_string;
-        }
-
-        if !wayland_owns_selection && wayland_selection_mime.length > 0 && thread_count > 0 {
-            request_wayland_clipboard_read(id, wayland_selection_mime);
-        }
-    }
-
-    on_wayland_data_offer_offer(void* data, wl_data_offer* data_offer, u8* mime_type_pointer) {
-        if data_offer != wayland_pending_offer return;
-
-        mime_type := convert_c_string(mime_type_pointer);
-        if mime_type == "text/plain;charset=utf-8" {
-            wayland_pending_offer_mime = "text/plain;charset=utf-8";
-        }
-        else if mime_type == "UTF8_STRING" && wayland_pending_offer_mime != "text/plain;charset=utf-8" {
-            wayland_pending_offer_mime = "UTF8_STRING";
-        }
-        else if mime_type == "text/plain" && wayland_pending_offer_mime.length == 0 {
-            wayland_pending_offer_mime = "text/plain";
-        }
-    }
-
-    on_wayland_data_offer_source_actions(void* data, wl_data_offer* data_offer, u32 source_actions) {}
-    on_wayland_data_offer_action(void* data, wl_data_offer* data_offer, u32 dnd_action) {}
-
-    on_wayland_data_source_target(void* data, wl_data_source* data_source, u8* mime_type) {}
-
-    on_wayland_data_source_send(void* data, wl_data_source* data_source, u8* mime_type, s32 fd) {
-        if clipboard.value.length > 0 && clipboard.value.data != null {
-            bytes_written: u64 = 0;
-            while bytes_written < cast(u64, clipboard.value.length) {
-                result := write(fd, clipboard.value.data + bytes_written, cast(u64, clipboard.value.length) - bytes_written);
-                if result <= 0 break;
-                bytes_written += cast(u64, result);
-            }
-        }
-        close(fd);
-    }
-
-    on_wayland_data_source_cancelled(void* data, wl_data_source* data_source) {
-        if wayland_data_source == data_source {
-            wayland_data_source = null;
-            wayland_owns_selection = false;
-        }
-        wl_data_source_destroy(data_source);
-    }
-
-    on_wayland_data_source_dnd_drop_performed(void* data, wl_data_source* data_source) {}
-    on_wayland_data_source_dnd_finished(void* data, wl_data_source* data_source) {}
-    on_wayland_data_source_action(void* data, wl_data_source* data_source, u32 dnd_action) {}
-
-    request_wayland_clipboard_read(wl_data_offer* offer, string mime_type) {
-        pipes: Array<int>[2];
-        if pipe(pipes.data) != 0 return;
-
-        wl_data_offer_receive(offer, mime_type.data, pipes[1]);
-        wl_display_flush(window.wl_display);
-        close(pipes[1]);
-
-        job_data: JobData;
-        job_data.int = pipes[0];
-        queue_work(read_wayland_clipboard_job, job_data);
-    }
-
-    read_wayland_clipboard_job(int thread_index, JobData job_data) {
-        read_pipe := job_data.int;
-        defer close(read_pipe);
-
-        capacity: u64 = 4096;
-        length: u64 = 0;
-        clipboard_buffer: u8* = allocate(capacity);
-        if clipboard_buffer == null return;
-
-        while true {
-            if length == capacity {
-                new_capacity := capacity * 2;
-                clipboard_buffer = reallocate(clipboard_buffer, capacity, new_capacity);
-                if clipboard_buffer == null return;
-                capacity = new_capacity;
-            }
-
-            bytes_read := read(read_pipe, clipboard_buffer + length, capacity - length);
-            if bytes_read <= 0 break;
-            length += cast(u64, bytes_read);
-        }
-
-        if length > 0 {
-            clipboard_string: string = { length = cast(s64, length); data = clipboard_buffer; }
-            if clipboard_string != clipboard.value {
-                set_clipboard(clipboard_string);
-            }
-            else {
-                free_allocation(clipboard_buffer);
-            }
-        }
-        else {
-            free_allocation(clipboard_buffer);
-        }
-    }
-
-    KeyCode, ModCode convert_codes(u64 keysym, ModCode mod_code) {
-
-        if (keysym & 0xFF00) == 0 {
-            if keysym >= 'a' && keysym <= 'z'
-                return cast(KeyCode, keysym), mod_code;
-
-            if keysym >= '0' && keysym <= '9' {
-                if mod_code & ModCode.Shift {
-                    mod_code &= ModCode.Alt | ModCode.Control;
-                    switch keysym {
-                        case '0'; keysym = ')';
-                        case '1'; keysym = '!';
-                        case '2'; keysym = '@';
-                        case '3'; keysym = '#';
-                        case '4'; keysym = '$';
-                        case '5'; keysym = '%';
-                        case '6'; keysym = '^';
-                        case '7'; keysym = '&';
-                        case '8'; keysym = '*';
-                        case '9'; keysym = '(';
-                    }
-                }
-                return cast(KeyCode, keysym), mod_code;
-            }
-
-            switch keysym {
-                case ';';  return select_keycode(KeyCode.Semicolon, KeyCode.Colon, mod_code);
-                case '=';  return select_keycode(KeyCode.Equals, KeyCode.Plus, mod_code);
-                case ',';  return select_keycode(KeyCode.Comma, KeyCode.LessThan, mod_code);
-                case '-';  return select_keycode(KeyCode.Minus, KeyCode.Underscore, mod_code);
-                case '.';  return select_keycode(KeyCode.Period, KeyCode.GreaterThan, mod_code);
-                case '/';  return select_keycode(KeyCode.ForwardSlash, KeyCode.Question, mod_code);
-                case '`';  return select_keycode(KeyCode.Tick, KeyCode.Tilde, mod_code);
-                case '[';  return select_keycode(KeyCode.OpenBracket, KeyCode.OpenBrace, mod_code);
-                case '\\'; return select_keycode(KeyCode.BackSlash, KeyCode.Pipe, mod_code);
-                case ']';  return select_keycode(KeyCode.CloseBracket, KeyCode.CloseBrace, mod_code);
-                case '\''; return select_keycode(KeyCode.Apostrophe, KeyCode.Quotation, mod_code);
-            }
-
-            return cast(KeyCode, keysym), mod_code;
-        }
-
-        if keysym >= XK_F1 && keysym <= XK_F12 return cast(KeyCode, keysym - 0xFEBE), mod_code;
-
-        switch keysym {
-            case XK_BackSpace; return KeyCode.Backspace, mod_code;
-            case XK_Tab;       return KeyCode.Tab, mod_code;
-            case XK_Return;    return KeyCode.Enter, mod_code;
-            case XK_Escape;    return KeyCode.Escape, mod_code;
-            case XK_Left;      return KeyCode.Left, mod_code;
-            case XK_Up;        return KeyCode.Up, mod_code;
-            case XK_Right;     return KeyCode.Right, mod_code;
-            case XK_Down;      return KeyCode.Down, mod_code;
-            case XK_Shift_L;
-            case XK_Shift_R;   return KeyCode.Shift, mod_code;
-            case XK_Control_L;
-            case XK_Control_R; return KeyCode.Control, mod_code;
-            case XK_Alt_L;
-            case XK_Alt_R;     return KeyCode.Alt, mod_code;
-            case XK_Delete;    return KeyCode.Delete, mod_code;
-        }
-
-        return KeyCode.Unhandled, mod_code;
-    }
-
-    ModCode convert_modcode(ModState mod) {
-        mod_code: ModCode;
-
-        if mod & ModState.ShiftMask   mod_code |= ModCode.Shift;
-        if mod & ModState.ControlMask mod_code |= ModCode.Control;
-        if mod & ModState.Mod1Mask    mod_code |= ModCode.Alt;
-
-        return mod_code;
-    }
-}
-else #if os == OS.Windows {
     u16* utf8_to_utf16_temp(string text) {
         buffer: u16* = temp_allocate(cast(u64, text.length + 1) * 2);
         write_index: u64 = 0;
@@ -1413,9 +1561,6 @@ else #if os == OS.Windows {
         buffer[write_index] = 0;
         return buffer;
     }
-
-    ignore_next_wm_char := false;
-    pending_high_surrogate: u32 = 0;
 
     s64 handle_window_inputs(Handle* handle, MessageType message, u64 wParam, s64 lParam) {
         result: s64 = 0;
@@ -1619,11 +1764,4 @@ else #if os == OS.Windows {
 
         return mod_code;
     }
-}
-
-KeyCode, ModCode select_keycode(KeyCode code, KeyCode shifted_code, ModCode mod_code) {
-    if mod_code & ModCode.Shift
-        return shifted_code, mod_code & (ModCode.Alt | ModCode.Control);
-
-    return code, mod_code;
 }
