@@ -1,5 +1,10 @@
 init_clipboard() {
-    #if os == OS.Windows {
+    #if os == OS.Linux {
+        if linux_window_backend == LinuxWindowBackend.Wayland {
+            init_wayland_clipboard();
+        }
+    }
+    else #if os == OS.Windows {
         AddClipboardFormatListener(window.handle);
 
         get_current_clipboard();
@@ -22,7 +27,12 @@ clipboard: Clipboard;
 
 save_string_to_clipboard(string value, ClipboardMode mode) {
     #if os == OS.Linux {
-        XSetSelectionOwner(window.handle, CLIPBOARD, window.window, 0);
+        if linux_window_backend == LinuxWindowBackend.Wayland {
+            set_wayland_clipboard_selection();
+        }
+        else {
+            XSetSelectionOwner(window.handle, CLIPBOARD, window.window, 0);
+        }
     }
     else #if os == OS.Windows {
         success := OpenClipboard(window.handle);

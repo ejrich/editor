@@ -148,8 +148,15 @@ init_graphics() {
             enabled_extensions[enabled_extensions.length++] = VK_KHR_SURFACE_EXTENSION_NAME.data;
         }
         #if os == OS.Linux {
-            if name == VK_KHR_XLIB_SURFACE_EXTENSION_NAME {
-                enabled_extensions[enabled_extensions.length++] = VK_KHR_XLIB_SURFACE_EXTENSION_NAME.data;
+            if linux_window_backend == LinuxWindowBackend.Wayland {
+                if name == VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME {
+                    enabled_extensions[enabled_extensions.length++] = VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME.data;
+                }
+            }
+            else {
+                if name == VK_KHR_XLIB_SURFACE_EXTENSION_NAME {
+                    enabled_extensions[enabled_extensions.length++] = VK_KHR_XLIB_SURFACE_EXTENSION_NAME.data;
+                }
             }
         }
         #if os == OS.Windows {
@@ -232,12 +239,22 @@ init_graphics() {
 
     // Create the window surface
     #if os == OS.Linux {
-        surface_create_info: VkXlibSurfaceCreateInfoKHR = {
-            dpy = window.handle;
-            window = window.window;
-        }
+        if linux_window_backend == LinuxWindowBackend.Wayland {
+            surface_create_info: VkWaylandSurfaceCreateInfoKHR = {
+                display = window.wl_display;
+                surface = window.wl_surface;
+            }
 
-        result = vkCreateXlibSurfaceKHR(instance, &surface_create_info, &allocator, &surface);
+            result = vkCreateWaylandSurfaceKHR(instance, &surface_create_info, &allocator, &surface);
+        }
+        else {
+            surface_create_info: VkXlibSurfaceCreateInfoKHR = {
+                dpy = window.handle;
+                window = window.window;
+            }
+
+            result = vkCreateXlibSurfaceKHR(instance, &surface_create_info, &allocator, &surface);
+        }
     }
     #if os == OS.Windows {
         surface_create_info: VkWin32SurfaceCreateInfoKHR = {
