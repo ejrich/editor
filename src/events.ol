@@ -92,6 +92,12 @@ handle_key_event(PressState state, KeyCode code, ModCode mod, string char) {
                 }
                 return;
             }
+
+            // On Windows, WM_KEYDOWN arrives with an empty char before WM_CHAR for printable keys;
+            // consume it in insert mode so it does not fall through to normal-mode keybinds.
+            if cast(u32, code) >= ' ' && cast(u32, code) <= 0x7E && (mod & (ModCode.Control | ModCode.Alt)) == ModCode.None {
+                return;
+            }
         }
 
         if handle_list_press(state, code, mod, char) return;

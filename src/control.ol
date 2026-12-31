@@ -73,21 +73,32 @@ u32 get_repeats() {
 }
 
 bool handle_key_command(PressState state, KeyCode code, ModCode mod, string char) {
-    if char.length == 0
+    if key_command.command == KeyCommand.None
         return false;
+
+    if code == KeyCode.Shift || code == KeyCode.Control || code == KeyCode.Alt
+        return false;
+
+    if code == KeyCode.Escape {
+        reset_key_command();
+        return false;
+    }
 
     result := false;
 
     switch key_command.command {
         case KeyCommand.FindChar; {
+            if char.length == 0 return true;
             find_character_in_line(!key_command.shifted, false, char);
             result = true;
         }
         case KeyCommand.UntilChar; {
+            if char.length == 0 return true;
             find_character_in_line(!key_command.shifted, true, char);
             result = true;
         }
         case KeyCommand.Find; {
+            if code == KeyCode.Unhandled return false;
             switch code {
                 case KeyCode.B; {
                     open_buffers_list();
@@ -104,6 +115,7 @@ bool handle_key_command(PressState state, KeyCode code, ModCode mod, string char
             }
         }
         case KeyCommand.GoTo; {
+            if code == KeyCode.Unhandled return false;
             switch code {
                 case KeyCode.S; {
                     source_control_status();
@@ -133,11 +145,13 @@ bool handle_key_command(PressState state, KeyCode code, ModCode mod, string char
             }
         }
         case KeyCommand.Replace; {
+            if char.length == 0 return true;
             replace_characters(char);
             edit_mode = EditMode.Normal;
             result = true;
         }
         case KeyCommand.ScrollTo; {
+            if code == KeyCode.Unhandled return false;
             switch code {
                 case KeyCode.T;
                     scroll_to_position(ScrollTo.Top);
@@ -150,6 +164,7 @@ bool handle_key_command(PressState state, KeyCode code, ModCode mod, string char
             result = true;
         }
         case KeyCommand.Quit; {
+            if code == KeyCode.Unhandled return false;
             switch code {
                 case KeyCode.Q; {
                     close_window(false);

@@ -300,6 +300,10 @@ free_line_and_children(BufferLine* line) {
 
 // Temporary allocation (resets every frame)
 void* temp_allocate(u64 size) {
+    // Pad out the size to make sure allocations remain 8-byte aligned
+    padding := size % 8;
+    if padding size += 8 - padding;
+
     cursor := temporary_buffer_cursor;
     assert(cursor + size < temp_buffer_size);
 
@@ -312,6 +316,9 @@ void* temp_allocate(u64 size) {
 }
 
 bool can_temp_allocate(u64 size) {
+    padding := size % 8;
+    if padding size += 8 - padding;
+
     cursor := temporary_buffer_cursor;
     return cursor + size < temp_buffer_size;
 }
