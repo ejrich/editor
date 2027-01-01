@@ -671,29 +671,48 @@ autocomplete_command() {
     // Handle command autocomplete
     if name_end == buffer_string.length || name_end >= command_prompt_buffer.cursor {
         candidate := empty_string;
-        each command in commands {
-            if starts_with(command.name, name) {
-                if candidate.length {
-                    if candidate.length > command.name.length {
-                        candidate.length = command.name.length;
-                        each i in name.length..command.name.length - 1 {
-                            if candidate[i] != command.name[i] {
-                                candidate.length = i;
-                                break;
-                            }
-                        }
-                    }
-                    else {
-                        each i in name.length..candidate.length - 1 {
-                            if candidate[i] != command.name[i] {
-                                candidate.length = i;
-                                break;
-                            }
-                        }
-                    }
+        low: s64 = 0;
+        high: s64 = commands.length;
+        while low < high {
+            middle := low + (high - low) / 2;
+            if string_compare(commands[middle].name, name) < 0 {
+                low = middle + 1;
+            }
+            else {
+                high = middle;
+            }
+        }
+
+        if low < commands.length && starts_with(commands[low].name, name) {
+            first_match := low;
+            upper_low := first_match;
+            upper_high: s64 = commands.length - 1;
+            while upper_low < upper_high {
+                middle := upper_low + (upper_high - upper_low + 1) / 2;
+                if starts_with(commands[middle].name, name) {
+                    upper_low = middle;
                 }
                 else {
-                    candidate = command.name;
+                    upper_high = middle - 1;
+                }
+            }
+
+            first_name := commands[first_match].name;
+            last_name := commands[upper_low].name;
+            candidate = first_name;
+            if first_match != upper_low {
+                common_length := first_name.length;
+                if last_name.length < common_length {
+                    common_length = last_name.length;
+                }
+                candidate.length = common_length;
+                if name.length < common_length {
+                    each i in name.length..common_length - 1 {
+                        if first_name[i] != last_name[i] {
+                            candidate.length = i;
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -936,14 +955,18 @@ call_command(string command, bool allocated) {
     }
 
     // Attempt to find the function and then call it
-    each command_def in commands {
-        if command_def.name == name {
-            command_prompt_buffer.result, command_prompt_buffer.result_string, command_prompt_buffer.free_result_string = command_def.handler(arguments);
-            return;
-        }
+    target_command: CommandDefinition = { name = name; }
+    matched_command_index := binary_search(commands, target_command, compare_command_definition);
+    if matched_command_index >= 0 {
+        command_prompt_buffer.result, command_prompt_buffer.result_string, command_prompt_buffer.free_result_string = commands[matched_command_index].handler(arguments);
+        return;
     }
 
     command_prompt_buffer.result = CommandResult.CommandNotFound;
+}
+
+int compare_command_definition(CommandDefinition a, CommandDefinition b) {
+    return string_compare(a.name, b.name);
 }
 
 set_search(string value, bool allocated) {

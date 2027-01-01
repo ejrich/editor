@@ -138,21 +138,21 @@ bool handle_keybind_event(KeyCode code, ModCode mod, bool list_only = false) {
 }
 
 reassign_keybind(KeyCode code, string keybind) {
-    each definition, i in keybind_definitions {
-        if definition.name == keybind {
-            index := i + 1;
-            // Determine if the keybind is already assigned
-            each lookup in keybind_lookup {
-                if lookup == index {
-                    lookup = 0;
-                    break;
-                }
+    target: KeybindDefinition = { name = keybind; }
+    definition_index := binary_search(keybind_definitions, target, compare_keybind_definition);
+    if definition_index >= 0 {
+        index := cast(int, definition_index + 1);
+        // Determine if the keybind is already assigned
+        each lookup in keybind_lookup {
+            if lookup == index {
+                lookup = 0;
+                break;
             }
-
-            keybind_lookup[cast(int, code)] = index;
-            write_keybinds();
-            return;
         }
+
+        keybind_lookup[cast(int, code)] = index;
+        write_keybinds();
+        return;
     }
 
     log("Unable to reassign keybind '%', not found\n", keybind);
@@ -191,17 +191,13 @@ parse_keybinds_file(string keybinds_file) {
                 log("Unable to parse keybind at line %, keybind name = %\n", line, name);
         }
         else if name.length > 0 && value.length > 0 {
-            handler_index := 0;
-            each definition, i in keybind_definitions {
-                if definition.name == name {
-                    handler_index = i + 1;
-                }
-            }
-
-            if handler_index == 0 {
+            target: KeybindDefinition = { name = name; }
+            definition_index := binary_search(keybind_definitions, target, compare_keybind_definition);
+            if definition_index < 0 {
                 log("Invalid keybind name % at line %\n", name, line);
                 continue;
             }
+            handler_index := cast(int, definition_index + 1);
 
             if value == "Unhandled" {
                 line++;
@@ -269,6 +265,10 @@ keybind_definitions: Array<KeybindDefinition>;
 keybind_lookup: Array<int>[0xF24];
 
 keybinds_file_path: string;
+
+int compare_keybind_definition(KeybindDefinition a, KeybindDefinition b) {
+    return string_compare(a.name, b.name);
+}
 
 assign_keybind(KeyCode code, KeybindHandler handler) {
     each definition, i in keybind_definitions {

@@ -787,11 +787,21 @@ string build_available_skills_prompt(Workspace* workspace) {
                 continue;
             }
 
+            low: s64 = 0;
+            high: s64 = skills.length;
             duplicate := false;
-            each existing_skill in skills {
-                if existing_skill.name == skill_name {
+            while low < high {
+                middle := low + (high - low) / 2;
+                comparison := string_compare(skills[middle].name, skill_name);
+                if comparison == 0 {
                     duplicate = true;
                     break;
+                }
+                else if comparison < 0 {
+                    low = middle + 1;
+                }
+                else {
+                    high = middle;
                 }
             }
 
@@ -806,6 +816,12 @@ string build_available_skills_prompt(Workspace* workspace) {
                 description = skill_description;
             }
             array_insert(&skills, entry, allocate, reallocate);
+            insert_index := skills.length - 1;
+            while insert_index > low {
+                skills[insert_index] = skills[insert_index - 1];
+                insert_index--;
+            }
+            skills[low] = entry;
         }
 
         finish_directory_search(&iterator);

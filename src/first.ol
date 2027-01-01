@@ -216,6 +216,7 @@ executable_name := "editor";
                         keybind_definitions_initial_value[0] = '[';
 
                         i := 1;
+                        sort(keybind_functions, keybind_function_sort);
                         each function in keybind_functions {
                             prefix := "{name = \""; #const
                             handler := "\"; handler = "; #const
@@ -268,7 +269,7 @@ executable_name := "editor";
                         commands_initial_value[0] = '[';
 
                         i := 1;
-                        bubble_sort(commands, command_sort);
+                        sort(commands, command_sort);
                         each command in commands {
                             prefix := "{name = \""; #const
                             middle := "\"; handler = __"; #const
@@ -294,7 +295,7 @@ executable_name := "editor";
                         set_global_variable_value(commands_variable, commands_initial_value);
                     }
 
-                    bubble_sort(tool_definitions, tool_sort);
+                    sort(tool_definitions, tool_sort);
                     if tool_entries_length > 0 && tools_variable != null && tool_schemas_variable != null {
                         tool_entries_length++;
                         tool_entries_initial_value: string = { length = tool_entries_length; data = default_allocator(tool_entries_length); }
@@ -507,6 +508,12 @@ struct KeybindFunction {
     name: string;
     no_repeat: bool;
     list: bool;
+}
+
+int keybind_function_sort(KeybindFunction a, KeybindFunction b) {
+    if a.name > b.name return 1;
+    if a.name < b.name return -1;
+    return 0;
 }
 
 // Code for verifying and generating commands

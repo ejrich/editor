@@ -22,10 +22,10 @@ Syntax* get_syntax_for_file(string file_path) {
 Syntax* get_syntax_for_extension(string extension) {
     trim_whitespace_from_end(&extension);
 
-    each syntax in syntax_configurations {
-        if syntax.extension == extension {
-            return &syntax;
-        }
+    target: Syntax = { extension = extension; }
+    syntax_index := binary_search(syntax_configurations, target, compare_syntax_by_extension);
+    if syntax_index >= 0 {
+        return &syntax_configurations[syntax_index];
     }
 
     return null;
@@ -67,27 +67,28 @@ enum SyntaxColor : u8 {
 
 syntax_colors := 7; #const
 
-int compare_strings(string a, string b) #inline {
-    minimum_length := a.length;
-    if b.length < minimum_length minimum_length = b.length;
-
-    each i in minimum_length {
-        if a[i] < b[i] return -1;
-        if a[i] > b[i] return 1;
-    }
-
-    if a.length < b.length return -1;
-    if a.length > b.length return 1;
-    return 0;
+int compare_syntax_by_extension(Syntax a, Syntax b) {
+    return string_compare(a.extension, b.extension);
 }
 
 #run {
+    if syntax_configurations.length > 1 {
+        each i in 1..syntax_configurations.length - 1 {
+            previous := syntax_configurations[i - 1].extension;
+            current := syntax_configurations[i].extension;
+            if string_compare(previous, current) >= 0 {
+                error_message := temp_string("Syntax configurations are not sorted: '", previous, "' before '", current, "'");
+                report_error(error_message);
+            }
+        }
+    }
+
     each syntax in syntax_configurations {
         if syntax.keywords.length > 1 {
             each i in 1..syntax.keywords.length - 1 {
                 previous := syntax.keywords[i - 1].value;
                 current := syntax.keywords[i].value;
-                if compare_strings(previous, current) >= 0 {
+                if string_compare(previous, current) >= 0 {
                     error_message := temp_string("Syntax keywords for '", syntax.extension, "' are not sorted: '", previous, "' before '", current, "'");
                     report_error(error_message);
                 }

@@ -196,30 +196,40 @@ move_to_diff_hunk(bool next) {
 
     target_row: u32 = diff.hunks[0].start_row;
     if next {
-        found := false;
-        each hunk in diff.hunks {
-            if hunk.start_row > current_row {
-                target_row = hunk.start_row;
-                found = true;
-                break;
+        low: s64 = 0;
+        high: s64 = diff.hunks.length;
+        while low < high {
+            middle := low + (high - low) / 2;
+            if diff.hunks[middle].start_row <= current_row {
+                low = middle + 1;
+            }
+            else {
+                high = middle;
             }
         }
-        if !found {
+        if low < diff.hunks.length {
+            target_row = diff.hunks[low].start_row;
+        }
+        else {
             target_row = diff.hunks[0].start_row;
         }
     }
     else {
-        found := false;
-        i := diff.hunks.length - 1;
-        while i >= 0 {
-            if diff.hunks[i].start_row < current_row {
-                target_row = diff.hunks[i].start_row;
-                found = true;
-                break;
+        low: s64 = 0;
+        high: s64 = diff.hunks.length;
+        while low < high {
+            middle := low + (high - low) / 2;
+            if diff.hunks[middle].start_row < current_row {
+                low = middle + 1;
             }
-            i--;
+            else {
+                high = middle;
+            }
         }
-        if !found {
+        if low > 0 {
+            target_row = diff.hunks[low - 1].start_row;
+        }
+        else {
             target_row = diff.hunks[diff.hunks.length - 1].start_row;
         }
     }
@@ -1105,14 +1115,30 @@ sync_diff_windows(Workspace* workspace) {
     }
 }
 
+int compare_diff_hunk_contains_row(DiffHunk hunk, DiffHunk target) {
+    if hunk.end_row < target.start_row return -1;
+    if hunk.start_row > target.start_row return 1;
+    return 0;
+}
+
 u32 find_initial_diff_row(DiffData* diff, u32 source_line) {
     if diff.hunks.length == 0 return 0;
 
     // Pick the first hunk at or after the user's current source line; fallback to the first hunk
-    each hunk in diff.hunks {
-        if hunk.new_start >= source_line {
-            return hunk.start_row;
+    low: s64 = 0;
+    high: s64 = diff.hunks.length;
+    while low < high {
+        middle := low + (high - low) / 2;
+        if diff.hunks[middle].new_start < source_line {
+            low = middle + 1;
         }
+        else {
+            high = middle;
+        }
+    }
+
+    if low < diff.hunks.length {
+        return diff.hunks[low].start_row;
     }
 
     return diff.hunks[0].start_row;
@@ -1121,10 +1147,10 @@ u32 find_initial_diff_row(DiffData* diff, u32 source_line) {
 u32 find_current_hunk_index(DiffData* diff, u32 cursor_row) {
     if diff.hunks.length == 0 return 0;
 
-    each hunk, i in diff.hunks {
-        if cursor_row >= hunk.start_row && cursor_row <= hunk.end_row {
-            return cast(u32, i + 1);
-        }
+    target: DiffHunk = { start_row = cursor_row; }
+    index := binary_search(diff.hunks, target, compare_diff_hunk_contains_row);
+    if index >= 0 {
+        return cast(u32, index + 1);
     }
 
     return 0;

@@ -1198,6 +1198,10 @@ bool is_text_character(u8 char) {
     return false;
 }
 
+int compare_syntax_keyword(SyntaxKeyword a, SyntaxKeyword b) {
+    return string_compare(a.value, b.value);
+}
+
 check_for_keyword(RenderLineState* state, Array<QuadInstanceData> quad_data, int length) {
     if state.current_word_cursor > 0 {
         if state.current_word_cursor <= state.syntax.max_keyword_length && state.syntax.keywords.length > 0 {
@@ -1206,28 +1210,16 @@ check_for_keyword(RenderLineState* state, Array<QuadInstanceData> quad_data, int
                 data = state.current_word_buffer.data;
             }
 
-            keywords := state.syntax.keywords;
-            low := 0;
-            high := keywords.length - 1;
-            while low <= high {
-                middle := low + (high - low) / 2;
-                keyword := keywords[middle];
-                comparison := compare_strings(keyword.value, current_word);
-                if comparison == 0 {
-                    color := appearance.syntax_colors[cast(u8, keyword.color)];
-                    chars_to_color := clamp(keyword.value.length, 0, length);
-                    if chars_to_color > 0 {
-                        each j in 1..chars_to_color {
-                            quad_data[length - j].color = color;
-                        }
+            target_keyword: SyntaxKeyword = { value = current_word; }
+            keyword_index := binary_search(state.syntax.keywords, target_keyword, compare_syntax_keyword);
+            if keyword_index >= 0 {
+                keyword := state.syntax.keywords[keyword_index];
+                color := appearance.syntax_colors[cast(u8, keyword.color)];
+                chars_to_color := clamp(keyword.value.length, 0, length);
+                if chars_to_color > 0 {
+                    each j in 1..chars_to_color {
+                        quad_data[length - j].color = color;
                     }
-                    break;
-                }
-                else if comparison < 0 {
-                    low = middle + 1;
-                }
-                else {
-                    high = middle - 1;
                 }
             }
         }
@@ -1580,7 +1572,7 @@ FT_Face*, u32 find_glyph_face(u32 codepoint) {
 
     each i in fallback_fonts.length {
         fallback := &fallback_fonts[i];
-        if compare_strings(fallback.name, font.name) == 0 {
+        if string_compare(fallback.name, font.name) == 0 {
             continue;
         }
 

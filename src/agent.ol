@@ -1393,14 +1393,19 @@ Array<ToolSchema> get_tool_schemas(AgentMode mode) #inline {
     return read_only_tool_schemas;
 }
 
+int compare_tool_by_name(Tool a, Tool b) {
+    return string_compare(a.name, b.name);
+}
+
 string, bool call_function(Workspace* workspace, FunctionCall function_call) {
-    each tool in tools {
-        if tool.name == function_call.name {
-            if workspace.agent_data.mode != AgentMode.Implement && !tool.read_only {
-                return "{\"success\":false,\"error\":\"Tool is not allowed in current agent mode\"}", false;
-            }
-            return tool.call(workspace, function_call.arguments);
+    target: Tool = { name = function_call.name; }
+    tool_index := binary_search(tools, target, compare_tool_by_name);
+    if tool_index >= 0 {
+        tool := tools[tool_index];
+        if workspace.agent_data.mode != AgentMode.Implement && !tool.read_only {
+            return "{\"success\":false,\"error\":\"Tool is not allowed in current agent mode\"}", false;
         }
+        return tool.call(workspace, function_call.arguments);
     }
 
     return "{\"success\":false,\"error\":\"Unknown tool\"}", false;
@@ -2557,21 +2562,10 @@ Array<ListEntry> get_models() {
     return model_entries;
 }
 
+allowed_model_count: int;
+
 int get_model_count() {
-    workspace := get_workspace();
-    if workspace.agent_data.status == AgentStatus.UrlNotConfigured return 0;
-    if workspace.agent_data.provider_index < 0 {
-        return models.length;
-    }
-
-    count := 0;
-    each model in models {
-        if is_model_allowed_for_workspace(workspace, model) {
-            count++;
-        }
-    }
-
-    return count;
+    return allowed_model_count;
 }
 
 change_model_filter(string filter) {
@@ -2586,10 +2580,12 @@ change_model_filter(string filter) {
     }
 
     model_entries.length = 0;
+    allowed_model_count = 0;
     has_filter := !string_is_empty(filter);
     each model, i in models {
         if !is_model_allowed_for_workspace(workspace, model) continue;
 
+        allowed_model_count++;
         if !has_filter || string_contains(model.name, filter, false) {
             model_entries[model_entries.length++] = {
                 key = i;
@@ -2721,15 +2717,7 @@ load_sessions_list() {
     }
 
     if session_list_entries.length > 1 {
-        each i in 1..session_list_entries.length - 1 {
-            current := session_list_entries[i];
-            j := i;
-            while j > 0 && session_list_entries[j - 1].last_modified < current.last_modified {
-                session_list_entries[j] = session_list_entries[j - 1];
-                j--;
-            }
-            session_list_entries[j] = current;
-        }
+        sort(session_list_entries, compare_session_entries_by_last_modified);
     }
 
     if !string_is_empty(workspace.agent_data.session_id) {
@@ -2748,6 +2736,12 @@ load_sessions_list() {
             }
         }
     }
+}
+
+int compare_session_entries_by_last_modified(AgentSessionEntry a, AgentSessionEntry b) {
+    if a.last_modified > b.last_modified return -1;
+    if a.last_modified < b.last_modified return 1;
+    return 0;
 }
 
 Array<ListEntry> get_sessions() {
