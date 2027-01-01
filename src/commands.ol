@@ -356,6 +356,39 @@ string, bool open_sessions_list_command() {
     return empty_string, false;
 }
 
+[command, align_enum]
+string, bool align_enum_command() {
+    buffer_window, buffer := get_current_window_and_buffer();
+    if buffer_window == null || buffer == null || buffer.hex_view {
+        return empty_string, false;
+    }
+
+    if buffer.read_only {
+        return "Unable to align enum in read only buffer", false;
+    }
+
+    if edit_mode != EditMode.Visual && edit_mode != EditMode.VisualLine && edit_mode != EditMode.VisualBlock {
+        return "No lines selected", false;
+    }
+
+    if buffer.line_count == 0 {
+        edit_mode = EditMode.Normal;
+        return empty_string, false;
+    }
+
+    start_line, end_line := get_visual_start_and_end_lines(buffer_window);
+    start_line = clamp(start_line, 0, buffer.line_count - 1);
+    end_line = clamp(end_line, 0, buffer.line_count - 1);
+    if start_line < buffer.write_start_line {
+        edit_mode = EditMode.Normal;
+        return empty_string, false;
+    }
+
+    align_enum_values(buffer_window, buffer, start_line, end_line);
+    edit_mode = EditMode.Normal;
+    return empty_string, false;
+}
+
 start_command_mode() {
     clear_buffer(CommandMode.Command);
 }

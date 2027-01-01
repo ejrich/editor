@@ -4897,6 +4897,98 @@ toggle_casing(bool upper) {
     }
 }
 
+align_enum_values(BufferWindow* buffer_window, Buffer* buffer, u32 start_line, u32 end_line) {
+    line_count := end_line - start_line + 1;
+    matches := temp_allocate_array<EnumLineMatch>(line_count);
+
+    starting_line := get_buffer_line(buffer, start_line);
+    matched_count: u32 = 0;
+    maximum_name_end_column: u32 = 0;
+    {
+        line := starting_line;
+        each line_index in line_count {
+            if line == null break;
+
+            match := parse_enum_line(line);
+            matches[line_index] = match;
+            if match.matched {
+                matched_count++;
+                if match.name_end_column > maximum_name_end_column {
+                    maximum_name_end_column = match.name_end_column;
+                }
+            }
+
+            line = line.next;
+        }
+    }
+
+    if matched_count == 0 return;
+
+    target_equals_column := maximum_name_end_column + 1;
+
+    has_modifications := false;
+    {
+        line := starting_line;
+        each line_index in line_count {
+            if line == null break;
+
+            match := matches[line_index];
+            if match.matched {
+                spaces_before_equals := target_equals_column - match.name_end_column;
+                if !is_enum_line_aligned(line, match, spaces_before_equals) {
+                    has_modifications = true;
+                    break;
+                }
+            }
+
+            line = line.next;
+        }
+    }
+
+    if !has_modifications return;
+
+    begin_change(buffer, start_line, end_line, buffer_window.cursor, buffer_window.line);
+
+    {
+        line := starting_line;
+        each line_index in line_count {
+            if line == null break;
+
+            match := matches[line_index];
+            if match.matched {
+                spaces_before_equals := target_equals_column - match.name_end_column;
+                if !is_enum_line_aligned(line, match, spaces_before_equals) {
+                    value_length := line.length - match.value_start_byte;
+                    new_length := match.name_end_byte + spaces_before_equals + 2 + value_length;
+                    new_line_buffer := temp_allocate_array<u8>(new_length);
+
+                    write_index: u32 = 0;
+                    write_index = copy_line_into_buffer(new_line_buffer.data, line, write_index, 0, cast(s32, match.name_end_byte) - 1);
+
+                    each _ in spaces_before_equals {
+                        new_line_buffer[write_index++] = ' ';
+                    }
+
+                    new_line_buffer[write_index++] = '=';
+                    new_line_buffer[write_index++] = ' ';
+
+                    write_index = copy_line_into_buffer(new_line_buffer.data, line, write_index, match.value_start_byte, cast(s32, line.length) - 1);
+
+                    new_line_text: string = { length = write_index; data = new_line_buffer.data; }
+                    add_text_to_line(buffer_window, line, new_line_text, clear = true);
+                }
+            }
+
+            line = line.next;
+        }
+    }
+
+    current_line := get_buffer_line(buffer, buffer_window.line);
+    buffer_window.cursor = clamp_normal_cursor(current_line, buffer_window.cursor);
+
+    record_change(buffer, start_line, end_line, buffer_window.cursor, buffer_window.line);
+}
+
 
 // Data structures
 struct BufferLock {
@@ -6507,4 +6599,104 @@ u32, u32 determine_max_lines_and_scroll_offset(BufferWindow* buffer_window, Work
     }
 
     return global_font_config.max_lines_with_bottom_window, settings.scroll_offset;
+}
+
+struct EnumLineMatch {
+    matched: bool;
+    name_end_byte: u32;
+    name_end_column: u32;
+    equals_byte: u32;
+    value_start_byte: u32;
+}
+
+bool is_enum_name_start(u8 character) #inline {
+    return (character >= 'A' && character <= 'Z') || (character >= 'a' && character <= 'z') || character == '_' || character >= 0x80;
+}
+
+bool is_enum_name_character(u8 character) #inline {
+    return is_enum_name_start(character) || (character >= '0' && character <= '9');
+}
+
+EnumLineMatch parse_enum_line(BufferLine* line) {
+    result: EnumLineMatch;
+    if line == null || line.length == 0 return result;
+
+    index: u32 = 0;
+    while index < line.length {
+        character := get_char(line, index);
+        if character != ' ' && character != '\t' break;
+        index++;
+    }
+
+    if index >= line.length || !is_enum_name_start(get_char(line, index)) {
+        return result;
+    }
+
+    index++;
+    while index < line.length && is_enum_name_character(get_char(line, index)) {
+        index++;
+    }
+    name_end_byte := index;
+
+    while index < line.length {
+        character := get_char(line, index);
+        if character != ' ' && character != '\t' break;
+        index++;
+    }
+
+    if index >= line.length || get_char(line, index) != '=' {
+        return result;
+    }
+    equals_byte := index;
+    index++;
+
+    if index < line.length && get_char(line, index) == '=' {
+        return result;
+    }
+
+    while index < line.length {
+        character := get_char(line, index);
+        if character != ' ' && character != '\t' break;
+        index++;
+    }
+
+    if index >= line.length {
+        return result;
+    }
+
+    value_first_character := get_char(line, index);
+    if value_first_character == ';' || value_first_character == ',' || value_first_character == '=' {
+        return result;
+    }
+
+    result = {
+        matched = true;
+        name_end_byte = name_end_byte;
+        name_end_column = utf8_column_at_byte(line, name_end_byte);
+        equals_byte = equals_byte;
+        value_start_byte = index;
+    }
+    return result;
+}
+
+bool is_enum_line_aligned(BufferLine* line, EnumLineMatch match, u32 spaces_before_equals) {
+    if match.equals_byte != match.name_end_byte + spaces_before_equals {
+        return false;
+    }
+
+    if match.value_start_byte != match.equals_byte + 2 {
+        return false;
+    }
+
+    if get_char(line, match.equals_byte + 1) != ' ' {
+        return false;
+    }
+
+    each offset in spaces_before_equals {
+        if get_char(line, match.name_end_byte + offset) != ' ' {
+            return false;
+        }
+    }
+
+    return true;
 }
