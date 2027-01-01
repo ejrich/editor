@@ -49,6 +49,7 @@ main() {
     frequency := cast(float, get_performance_frequency());
     start := get_performance_counter();
     frame, frames_accumulated := 0;
+    window_shown := false;
 
     average_frame_time := 0.1;
     time_accumulated := 0.0;
@@ -91,6 +92,11 @@ main() {
             draw_performance_stats(average_frame_time, frequency);
             flush_font_texture_updates();
             submit_frame();
+
+            if !window_shown {
+                show_window();
+                window_shown = true;
+            }
         }
     }
 

@@ -85,6 +85,12 @@ close_window() {
     }
 }
 
+show_window() {
+    #if os == OS.Windows {
+        ShowWindow(window.handle, WindowShow.SW_NORMAL);
+    }
+}
+
 // Poll new events from the window and dispatch the necessary event handlers
 handle_inputs() {
     #if os == OS.Linux {
@@ -106,7 +112,7 @@ trigger_window_update() {
         write(window_update_write_pipe, &ping, 1);
     }
     #if os == OS.Windows {
-        SendNotifyMessageW(window.handle, MessageType.WM_USER, 0, 0);
+        PostMessageW(window.handle, MessageType.WM_USER, 0, 0);
     }
 }
 
@@ -1723,7 +1729,6 @@ else #if os == OS.Windows {
         RegisterClassExW(&window_class);
 
         window.handle = CreateWindowExW(ExtendedWindowStyle.WS_EX_LAYERED, wide_app_name, wide_app_name, WindowStyle.WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, settings.window_width, settings.window_height, null, null, hinstance, null);
-        ShowWindow(window.handle, WindowShow.SW_NORMAL);
 
         margins: MARGINS = {
             cxLeftWidth = -1;
@@ -1734,6 +1739,12 @@ else #if os == OS.Windows {
         DwmExtendFrameIntoClientArea(window.handle, &margins);
         transparency := cast(u8, clamp(settings.background_transparency, 0.0, 1.0) * 255);
         SetLayeredWindowAttributes(window.handle, 0x0, transparency, 2);
+
+        message: MSG;
+        while PeekMessageW(&message, null, 0, 0, RemoveMsg.PM_REMOVE) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
     }
 
     close_win32_window() {
