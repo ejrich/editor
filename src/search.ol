@@ -9,6 +9,11 @@ open_files_list() {
         free_allocation(current_file_filter.data);
         current_file_filter = empty_string;
     }
+    if !string_is_empty(applied_file_filter) {
+        free_allocation(applied_file_filter.data);
+        applied_file_filter = empty_string;
+    }
+    has_applied_file_filter = false;
 
     files_loaded_pending = false;
     loading_files = true;
@@ -412,9 +417,19 @@ search_file_for_text(Workspace* workspace, Array<SearchResult>* results, string 
 }
 
 Directory* get_or_create_directory(string name, Directory* parent_directory, Array<Directory*>* sub_directories) {
-    each sub_directory in *sub_directories {
-        if sub_directory.name == name {
-            return sub_directory;
+    low: s64 = 0;
+    high: s64 = sub_directories.length;
+    while low < high {
+        middle := low + (high - low) / 2;
+        comparison := string_compare(sub_directories.data[middle].name, name);
+        if comparison == 0 {
+            return sub_directories.data[middle];
+        }
+        else if comparison < 0 {
+            low = middle + 1;
+        }
+        else {
+            high = middle;
         }
     }
 
@@ -426,6 +441,12 @@ Directory* get_or_create_directory(string name, Directory* parent_directory, Arr
     directory.sub_directories.data = null;
 
     array_insert(sub_directories, directory, allocate, reallocate);
+    insert_index := sub_directories.length - 1;
+    while insert_index > low {
+        sub_directories.data[insert_index] = sub_directories.data[insert_index - 1];
+        insert_index--;
+    }
+    sub_directories.data[low] = directory;
 
     return directory;
 }
@@ -525,19 +546,15 @@ load_directory(Workspace* workspace, string path, Directory* parent_directory, A
     }
 }
 
-directories_to_ignore: Array<string> = [".", "..", "bin", "obj", ".git"]
+directories_to_ignore: Array<string> = [".", "..", ".git", "bin", "obj"]
 
 bool ignore_directory(string target, Workspace* workspace) {
-    each directory in directories_to_ignore {
-        if target == directory {
-            return true;
-        }
+    if binary_search(directories_to_ignore, target, string_compare) >= 0 {
+        return true;
     }
 
-    each directory in workspace.excluded_directories {
-        if target == directory {
-            return true;
-        }
+    if workspace.excluded_directories.length > 0 && binary_search(workspace.excluded_directories, target, string_compare) >= 0 {
+        return true;
     }
 
     return false;
@@ -546,6 +563,7 @@ bool ignore_directory(string target, Workspace* workspace) {
 Array<ListEntry> get_files() {
     if files_loaded_pending && !loading_files {
         files_loaded_pending = false;
+        has_applied_file_filter = false;
         apply_file_filter(current_file_filter);
     }
 
@@ -631,15 +649,20 @@ apply_file_filter(string filter) {
 
         free_allocation(filtered_file_entries.data);
         filtered_file_entries.data = allocate(size_of(ListEntry) * filtered_file_entries_allocated);
+        has_applied_file_filter = false;
     }
-
-    filtered_file_entries.length = 0;
 
     if string_is_empty(filter) {
         filtered_file_entries.length = file_entries.length;
         each file, i in file_entries {
             filtered_file_entries[i] = file;
         }
+
+        if !string_is_empty(applied_file_filter) {
+            free_allocation(applied_file_filter.data);
+            applied_file_filter = empty_string;
+        }
+        has_applied_file_filter = true;
     }
     else {
         lower_filter_buffer: Array<u8>[filter.length];
@@ -648,11 +671,35 @@ apply_file_filter(string filter) {
         }
         lower_filter: string = { length = filter.length; data = lower_filter_buffer.data; }
 
-        each file in file_entries {
-            if file_path_contains_lower(file.name, file.directory, lower_filter) {
-                filtered_file_entries[filtered_file_entries.length++] = file;
+        can_narrow := has_applied_file_filter && (
+            string_is_empty(applied_file_filter) ||
+            (lower_filter.length >= applied_file_filter.length &&
+                simd_find_substring(lower_filter.data, cast(u64, lower_filter.length), applied_file_filter.data, cast(u64, applied_file_filter.length)) >= 0)
+        );
+
+        if can_narrow {
+            write_index: s64 = 0;
+            each file in filtered_file_entries {
+                if file_path_contains_lower(file.name, file.directory, lower_filter) {
+                    filtered_file_entries[write_index++] = file;
+                }
+            }
+            filtered_file_entries.length = write_index;
+        }
+        else {
+            filtered_file_entries.length = 0;
+            each file in file_entries {
+                if file_path_contains_lower(file.name, file.directory, lower_filter) {
+                    filtered_file_entries[filtered_file_entries.length++] = file;
+                }
             }
         }
+
+        if !string_is_empty(applied_file_filter) {
+            free_allocation(applied_file_filter.data);
+        }
+        applied_file_filter = copy_string(lower_filter);
+        has_applied_file_filter = true;
     }
 }
 
@@ -700,6 +747,11 @@ cleanup_files() {
     }
 
     file_entries.length = 0;
+    if !string_is_empty(applied_file_filter) {
+        free_allocation(applied_file_filter.data);
+        applied_file_filter = empty_string;
+    }
+    has_applied_file_filter = false;
     reset_search_results_strings();
 }
 
@@ -713,6 +765,8 @@ loading_files: bool;
 cancel_loading_files: bool;
 files_loaded_pending: bool;
 current_file_filter: string;
+applied_file_filter: string;
+has_applied_file_filter: bool;
 
 file_entries: Array<ListEntry>;
 filtered_file_entries: Array<ListEntry>;
@@ -1034,18 +1088,36 @@ search_directory(Workspace* workspace, string path, Directory* parent_directory,
     }
 }
 
-file_types_to_ignore: Array<string> = [".exe", ".pdb", ".dll", ".so", ".a"]
+file_types_to_ignore: Array<string> = [".a", ".dll", ".exe", ".pdb", ".so"]
 
 bool ignore_file(string file, Workspace* workspace) {
-    each file_type in file_types_to_ignore {
-        if ends_with(file, file_type) {
+    dot_index := file.length - 1;
+    while dot_index >= 0 && file[dot_index] != '.' {
+        dot_index--;
+    }
+
+    if dot_index >= 0 {
+        extension: string = {
+            length = file.length - dot_index;
+            data = file.data + dot_index;
+        }
+
+        if binary_search(file_types_to_ignore, extension, string_compare) >= 0 {
             return true;
+        }
+
+        if !workspace.has_complex_excluded_extensions && workspace.excluded_extensions.length > 0 {
+            if binary_search(workspace.excluded_extensions, extension, string_compare) >= 0 {
+                return true;
+            }
         }
     }
 
-    each file_type in workspace.excluded_extensions {
-        if ends_with(file, file_type) {
-            return true;
+    if workspace.has_complex_excluded_extensions {
+        each file_type in workspace.excluded_extensions {
+            if ends_with(file, file_type) {
+                return true;
+            }
         }
     }
 

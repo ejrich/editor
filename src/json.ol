@@ -314,13 +314,26 @@ serialize_json_enum(void* data, EnumTypeInfo* type_info, StringBuffer* buffer) {
     }
 
     found := false;
-    each enum_value in type_info.values {
-        if enum_value.value == value {
+    if type_info.values.length > JSON_LOOKUP_CACHE_MIN_ENTRIES {
+        enum_cache := get_json_enum_value_cache(type_info);
+        target_enum: EnumValue = { value = value; }
+        enum_index := binary_search(enum_cache.values_by_value, target_enum, compare_enum_value_by_value);
+        if enum_index >= 0 {
             add_char_to_string_buffer(buffer, '"');
-            add_to_string_buffer(buffer, enum_value.name);
+            add_to_string_buffer(buffer, enum_cache.values_by_value[enum_index].name);
             add_char_to_string_buffer(buffer, '"');
             found = true;
-            break;
+        }
+    }
+    else {
+        each enum_value in type_info.values {
+            if enum_value.value == value {
+                add_char_to_string_buffer(buffer, '"');
+                add_to_string_buffer(buffer, enum_value.name);
+                add_char_to_string_buffer(buffer, '"');
+                found = true;
+                break;
+            }
         }
     }
 
@@ -351,6 +364,11 @@ serialize_json_array(void* data, TypeInfo* element_type, StringBuffer* buffer) {
 
 
 u64 parse_json(string text, u64 i, void* pointer, StructTypeInfo* type) {
+    struct_cache: JsonStructFieldCache*;
+    if type.fields.length > JSON_LOOKUP_CACHE_MIN_ENTRIES {
+        struct_cache = get_json_struct_field_cache(type);
+    }
+
     in_object := false;
     while i < text.length {
         char := text[i];
@@ -371,10 +389,19 @@ u64 parse_json(string text, u64 i, void* pointer, StructTypeInfo* type) {
 
             // Try to find a field with the name
             matched_field: TypeField*;
-            each field in type.fields {
-                if field.name == name {
-                    matched_field = &field;
-                    break;
+            if struct_cache != null {
+                target_field: TypeField = { name = name; }
+                field_index := binary_search(struct_cache.fields_by_name, target_field, compare_type_field_by_name);
+                if field_index >= 0 {
+                    matched_field = &struct_cache.fields_by_name[field_index];
+                }
+            }
+            else {
+                each field in type.fields {
+                    if field.name == name {
+                        matched_field = &field;
+                        break;
+                    }
                 }
             }
 
@@ -663,10 +690,20 @@ u64 parse_json_value(string text, u64 i, void* pointer, TypeInfo* type_info) {
                 enum_type := cast(EnumTypeInfo*, type_info);
                 raw_enum_value: s64;
 
-                each enum_value in enum_type.values {
-                    if enum_value.name == value {
-                        raw_enum_value = enum_value.value;
-                        break;
+                if enum_type.values.length > JSON_LOOKUP_CACHE_MIN_ENTRIES {
+                    enum_cache := get_json_enum_value_cache(enum_type);
+                    target_enum: EnumValue = { name = value; }
+                    enum_index := binary_search(enum_cache.values_by_name, target_enum, compare_enum_value_by_name);
+                    if enum_index >= 0 {
+                        raw_enum_value = enum_cache.values_by_name[enum_index].value;
+                    }
+                }
+                else {
+                    each enum_value in enum_type.values {
+                        if enum_value.name == value {
+                            raw_enum_value = enum_value.value;
+                            break;
+                        }
                     }
                 }
 
@@ -885,4 +922,135 @@ u64 skip_json_value(string text, u64 i) {
     }
 
     return i;
+}
+
+JSON_LOOKUP_CACHE_MIN_ENTRIES := 4; #const
+
+struct JsonStructFieldCache {
+    type: StructTypeInfo*;
+    fields_by_name: Array<TypeField>;
+}
+
+struct JsonEnumValueCache {
+    type: EnumTypeInfo*;
+    values_by_name: Array<EnumValue>;
+    values_by_value: Array<EnumValue>;
+}
+
+json_cache_lock: int;
+json_struct_caches: Array<JsonStructFieldCache*>;
+json_enum_caches: Array<JsonEnumValueCache*>;
+
+lock_json_cache() {
+    spins: u32 = 0;
+    while compare_exchange(&json_cache_lock, 1, 0) != 0 {
+        spin_backoff(&spins);
+    }
+}
+
+unlock_json_cache() {
+    compare_exchange(&json_cache_lock, 0, 1);
+}
+
+int compare_type_field_by_name(TypeField a, TypeField b) {
+    return string_compare(a.name, b.name);
+}
+
+int compare_enum_value_by_name(EnumValue a, EnumValue b) {
+    return string_compare(a.name, b.name);
+}
+
+int compare_enum_value_by_value(EnumValue a, EnumValue b) {
+    if a.value < b.value return -1;
+    if a.value > b.value return 1;
+    return 0;
+}
+
+JsonStructFieldCache* get_json_struct_field_cache(StructTypeInfo* type) {
+    lock_json_cache();
+    defer unlock_json_cache();
+
+    target_address := cast(u64, type);
+    low: s64 = 0;
+    high: s64 = json_struct_caches.length;
+    while low < high {
+        middle := low + (high - low) / 2;
+        entry_address := cast(u64, json_struct_caches[middle].type);
+        if entry_address == target_address {
+            return json_struct_caches[middle];
+        }
+        else if entry_address < target_address {
+            low = middle + 1;
+        }
+        else {
+            high = middle;
+        }
+    }
+
+    cache := new<JsonStructFieldCache>();
+    cache.type = type;
+    if type.fields.length > 0 {
+        cache.fields_by_name.length = type.fields.length;
+        cache.fields_by_name.data = allocate(type.fields.length * size_of(TypeField));
+        memory_copy(cache.fields_by_name.data, type.fields.data, type.fields.length * size_of(TypeField));
+        sort(cache.fields_by_name, compare_type_field_by_name);
+    }
+
+    array_insert(&json_struct_caches, cache, allocate, reallocate);
+    insert_index := json_struct_caches.length - 1;
+    while insert_index > low {
+        json_struct_caches[insert_index] = json_struct_caches[insert_index - 1];
+        insert_index--;
+    }
+    json_struct_caches[low] = cache;
+
+    return cache;
+}
+
+JsonEnumValueCache* get_json_enum_value_cache(EnumTypeInfo* type) {
+    lock_json_cache();
+    defer unlock_json_cache();
+
+    target_address := cast(u64, type);
+    low: s64 = 0;
+    high: s64 = json_enum_caches.length;
+    while low < high {
+        middle := low + (high - low) / 2;
+        entry_address := cast(u64, json_enum_caches[middle].type);
+        if entry_address == target_address {
+            return json_enum_caches[middle];
+        }
+        else if entry_address < target_address {
+            low = middle + 1;
+        }
+        else {
+            high = middle;
+        }
+    }
+
+    cache := new<JsonEnumValueCache>();
+    cache.type = type;
+    if type.values.length > 0 {
+        byte_size := type.values.length * size_of(EnumValue);
+
+        cache.values_by_name.length = type.values.length;
+        cache.values_by_name.data = allocate(byte_size);
+        memory_copy(cache.values_by_name.data, type.values.data, byte_size);
+        sort(cache.values_by_name, compare_enum_value_by_name);
+
+        cache.values_by_value.length = type.values.length;
+        cache.values_by_value.data = allocate(byte_size);
+        memory_copy(cache.values_by_value.data, type.values.data, byte_size);
+        sort(cache.values_by_value, compare_enum_value_by_value);
+    }
+
+    array_insert(&json_enum_caches, cache, allocate, reallocate);
+    insert_index := json_enum_caches.length - 1;
+    while insert_index > low {
+        json_enum_caches[insert_index] = json_enum_caches[insert_index - 1];
+        insert_index--;
+    }
+    json_enum_caches[low] = cache;
+
+    return cache;
 }

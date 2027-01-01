@@ -146,10 +146,28 @@ load_local_settings(Workspace* workspace) {
 
     if workspace.local_settings.excluded_directories.length {
          workspace.excluded_directories = string_with_commas_to_array(workspace.local_settings.excluded_directories);
+         sort(workspace.excluded_directories, string_compare);
     }
 
+    workspace.has_complex_excluded_extensions = false;
     if workspace.local_settings.excluded_extensions.length {
          workspace.excluded_extensions = string_with_commas_to_array(workspace.local_settings.excluded_extensions);
+         sort(workspace.excluded_extensions, string_compare);
+         each extension in workspace.excluded_extensions {
+             if extension.length == 0 || extension[0] != '.' {
+                 workspace.has_complex_excluded_extensions = true;
+                 break;
+             }
+             if extension.length > 1 {
+                 each i in 1..extension.length - 1 {
+                     if extension[i] == '.' {
+                         workspace.has_complex_excluded_extensions = true;
+                         break;
+                     }
+                 }
+             }
+             if workspace.has_complex_excluded_extensions break;
+         }
     }
 }
 
@@ -172,6 +190,7 @@ close_local_settings(Workspace* workspace) {
         free_allocation(workspace.excluded_extensions.data);
         workspace.excluded_extensions.data = null;
     }
+    workspace.has_complex_excluded_extensions = false;
 
     workspace.local_settings.source_control = SourceControl.None;
     workspace.local_settings.excluded_directories = empty_string;

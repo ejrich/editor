@@ -249,6 +249,8 @@ set_command_line(Workspace* workspace) {
         last_line = new_line;
 
         workspace.terminal_data.buffer.line_count++;
+        workspace.terminal_data.buffer.last_line = new_line;
+        mark_buffer_changed(&workspace.terminal_data.buffer);
         calculate_line_digits(&workspace.terminal_data.buffer);
     }
 

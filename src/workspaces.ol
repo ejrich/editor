@@ -15,6 +15,7 @@ struct Workspace {
     local_settings: LocalSettings;
     excluded_directories: Array<string>;
     excluded_extensions: Array<string>;
+    has_complex_excluded_extensions: bool;
     command_keybinds: Array<CommandKeybind>;
     sub_directories: Array<Directory*>;
     agent_data: AgentData;
