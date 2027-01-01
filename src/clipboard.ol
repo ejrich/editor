@@ -26,6 +26,8 @@ struct Clipboard {
 clipboard: Clipboard;
 
 save_string_to_clipboard(string value, ClipboardMode mode) {
+    set_clipboard(value, mode);
+
     #if os == OS.Linux {
         if linux_window_backend == LinuxWindowBackend.Wayland {
             set_wayland_clipboard_selection();
@@ -83,8 +85,6 @@ save_string_to_clipboard(string value, ClipboardMode mode) {
             CloseClipboard();
         }
     }
-
-    set_clipboard(value, mode);
 }
 
 set_clipboard(string value, ClipboardMode mode = ClipboardMode.Normal) {

@@ -14,6 +14,15 @@ init_exception_handler() {
             sa_restorer = signal_restorer;
         }
         rt_sigaction(LinuxSignal.SIGSEGV, &sigaction, null, 8);
+
+        pipe_handler: SigHandler_T;
+        pipe_handler.sigaction_handler = ignore_signal_handler;
+        pipe_sigaction: Sigaction = {
+            sa_handler = pipe_handler;
+            sa_flags = 0x4000004;
+            sa_restorer = signal_restorer;
+        }
+        rt_sigaction(LinuxSignal.SIGPIPE, &pipe_sigaction, null, 8);
     }
 }
 
@@ -185,6 +194,8 @@ init_exception_handler() {
 
         exit_program(-1);
     }
+
+    ignore_signal_handler(LinuxSignal signal, SigInfo* info, UContext* ucontext) {}
 
     signal_restorer() {
         rt_sigreturn();
