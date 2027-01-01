@@ -1024,7 +1024,12 @@ u32, float, float render_line_with_cursor_and_state(FontTexture* font_texture, R
                         }
                         else {
                             if !escaping && match_value_in_line(line, line_char_cursor, char, state.syntax.multi_line_string_boundary, byte_index) {
-                                reset_state_after = multi_line_string_boundary_length - 1;
+                                if multi_line_string_boundary_length == 1 {
+                                    state.in_multi_line_string = false;
+                                }
+                                else {
+                                    reset_state_after = multi_line_string_boundary_length - 1;
+                                }
                             }
                             escaping = false;
                         }
